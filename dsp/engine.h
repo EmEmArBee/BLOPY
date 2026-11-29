@@ -56,7 +56,20 @@ void eng_chord(const float notes[4], const float order[4], float bass, float gli
 /* the arpeggiator: mode 0 off, 1 up, 2 down, 3 up-down, 4 random, 5 as played (chord-tone order); rate 0..3 = 1/4 1/8
  * 1/16 1/32; octs 1..4; gate 0..1; swing 0..1 */
 void eng_arp(int mode, int rate, int octs, float gate, float swing);
-int eng_arp_ticks(void);               /* notes the arpeggiator played (for the tests) */
+int eng_arp_ticks(void);
+int eng_hits(void);                    /* chord hits struck so far (for the tests) */
+
+/* the chord sequencer: up to 32 steps, each a chord (4 notes low to high, the same in chord-tone order, the bass; the first
+ * note 0 = a rest), its length in 16th steps, its rhythm (an index the resolver turns into a rhythm; 255 = leave it) and
+ * its strum 0..100. It changes the chord on the 16th clock, so in time with the tempo and the MIDI clock. */
+typedef struct { uint8_t notes[4], order[4], bass, len, rhythm, strum; } seqstep_t;
+void eng_seq_step(int idx, const seqstep_t *s);
+void eng_seq_cfg(int n);               /* the number of steps, 1..32 */
+void eng_seq_run(int on);              /* start from the first step (on the next 16th), or stop */
+void eng_seq_state(int *pos, int *left, int *len);     /* the step playing, the 16ths left in it, its length */
+int eng_seq_running(void);
+int eng_cmd_room(void);                /* free places in the command queue (it is short: send big batches a few at a time) */
+void eng_seq_resolver(void (*fn)(int index, rhythm_t *out));               /* notes the arpeggiator played (for the tests) */
 void eng_stop(void);
 /* an outside MIDI clock's beat: the even step STEP (0..15) began at AT_MS (plat_ms); STEP -1: the clock is gone */
 void eng_sync(int step, uint32_t at_ms);

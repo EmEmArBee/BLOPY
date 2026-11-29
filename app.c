@@ -34,6 +34,12 @@
 /* a custom chord preset: 8 characters (space padded), edited once or not, chords apply to all octaves or per key,
  * and one packed chord per key (see crec_pack) */
 typedef struct { char name[8]; uint8_t used, shared; uint16_t rec[NKEYS]; } cust_t;
+#define NSEQ 4                           /* chord sequences */
+#define SEQ_REST 255
+/* a step of a chord sequence: the key (a chord of the grid in use), its length (an index), and the sound settings it
+ * keeps: rhythm, voicing, strum, octave (-2..2) */
+typedef struct { uint8_t key, len, rhythm, voicing, strum; int8_t octave; } sstep_t;
+typedef struct { uint8_t n_idx, grid, tonic, rich, used; sstep_t st[32]; } seq_t;   /* steps: 8, 16 or 32 */
 typedef struct {
     uint32_t magic;
     uint8_t grid, key, rich, voicing;
@@ -49,7 +55,10 @@ typedef struct {
     uint8_t cslot, rsv[2];                      /* the custom preset REC + key edits from a built-in grid */
     cust_t cust[NCUST];
     uint8_t arp_mode, arp_rate, arp_oct, arp_gate, arp_swing, arp_latch;   /* the arpeggiator (added after the editor) */
+    uint8_t sq_cur;                      /* the chord sequences (added after the arpeggiator) */
+    seq_t seq[NSEQ];
 } settings_t;
+#define SET_SIZE_V3 560                  /* ... and before the sequencer */
 #define SET_SIZE_V2 552                  /* sizeof the settings before the arpeggiator: those saves still load */
 static settings_t set;
 static uint8_t set_dirty;
@@ -62,6 +71,16 @@ static struct {
     cust_t p;
 } ed;
 static void cust_defaults(void);
+static void seq_defaults(void)
+{
+    int q, i;
+    memset(set.seq, 0, sizeof set.seq);
+    set.sq_cur = 0;
+    for (q = 0; q < NSEQ; q++) {
+        set.seq[q].n_idx = 1;
+        for (i = 0; i < 32; i++) { set.seq[q].st[i].key = SEQ_REST; set.seq[q].st[i].len = 3; }
+    }
+}
 static void arp_defaults(void) { set.arp_mode = 0; set.arp_rate = 2; set.arp_oct = 0; set.arp_gate = 60; set.arp_swing = 0; set.arp_latch = 0; }
 
 static void settings_defaults(void)
@@ -77,6 +96,7 @@ static void settings_defaults(void)
     set.creature = 0; set.eyes = 0; set.decor = 0; set.acc = 0;
     cust_defaults();
     arp_defaults();
+    seq_defaults();
 }
 
 static float glide_s(void) { return set.glide < 1u ? 0.0f : (float)set.glide * 0.015f; }
@@ -145,6 +165,17 @@ static const char *const SCOPE_NAME[2] = {"THIS KEY", "ALL OCT"};
 static const char *const ARP_MODE_NAME[6] = {"OFF", "UP", "DOWN", "UP-DOWN", "RANDOM", "PLAYED"};
 static const char *const ARP_RATE_NAME[4] = {"1/4", "1/8", "1/16", "1/32"};
 static const char *const ARP_OCT_NAME[4] = {"1", "2", "3", "4"};
+static const char *const SEQ_LEN_NAME[8] = {"1/16", "1/8", "1/8.", "1/4", "1/4.", "1/2", "1/2.", "1 BAR"};
+static const uint8_t SEQ_LEN_STEPS[8] = {1, 2, 3, 4, 6, 8, 12, 16};
+static const char *const SEQ_N_NAME[3] = {"8", "16", "32"};
+static const uint8_t SEQ_N_VAL[3] = {8, 16, 32};
+static const char *const SEQ_PAT_NAME[NSEQ] = {"1", "2", "3", "4"};
+static const char *const SEQ_OCT_NAME[5] = {"-2", "-1", "0", "+1", "+2"};
+static const char *const SEQ_CLR_NAME[3] = {"-", "STEP", "ALL"};
+static const char *const SEQ_STEP_NAME[32] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32"};
+static const char *const SEQ_KEY_NAME[28] = {"REST", "F3", "Gb3", "G3", "Ab3", "A3", "Bb3", "B3", "C4", "Db4", "D4", "Eb4", "E4",
+    "F4", "Gb4", "G4", "Ab4", "A4", "Bb4", "B4", "C5", "Db5", "D5", "Eb5", "E5", "F5", "Gb5", "G5"};
 static const char *const SLOT_NAME[NCUST] = {"1", "2", "3", "4", "5", "6", "7", "8"};
 static const char CHARSET[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
 #define NCHARS 38
@@ -391,25 +422,31 @@ static void spread(float *n, int mode)   /* SERRE as is, OUVERT drop 2, LARGE dr
 
 /* ------------------------------------------------------------------ engine links --- */
 static void send_sound(void) { eng_sound(&SOUNDS[set.sound]); }
-static void send_rhythm(void)
+static void rhythm_make(int def, rhythm_t *r)       /* the rhythm of an index (the engine asks for it from the sequencer) */
 {
-    rhythm_t r;
-    int i, def = set.rhythm;
-    const char *s = RHYTHM_DEF[def].s;
-    memset(&r, 0, sizeof r);
-    r.hold = s[0] == 0;
-    r.gate = RHYTHM_DEF[def].gate;
-    r.swing = RHYTHM_DEF[def].swing;
-    r.atk = RHYTHM_DEF[def].atk;
-    if (!r.hold)
+    int i;
+    const char *s;
+    if (def < 0 || def >= NRHYTHM) def = 0;
+    s = RHYTHM_DEF[def].s;
+    memset(r, 0, sizeof *r);
+    r->hold = s[0] == 0;
+    r->gate = RHYTHM_DEF[def].gate;
+    r->swing = RHYTHM_DEF[def].swing;
+    r->atk = RHYTHM_DEF[def].atk;
+    if (!r->hold)
         for (i = 0; i < 16; i++) {
             if (s[i] == 'X' || s[i] == 'x') {
                 int len = 1;
                 while (i + len < 16 && s[i + len] == '-') len++;
-                r.v[i] = s[i] == 'X' ? 1.0f : 0.62f;
-                r.len[i] = (uint8_t)len;
+                r->v[i] = s[i] == 'X' ? 1.0f : 0.62f;
+                r->len[i] = (uint8_t)len;
             }
         }
+}
+static void send_rhythm(void)
+{
+    rhythm_t r;
+    rhythm_make(set.rhythm, &r);
     eng_rhythm(&r);
 }
 /* ------------------------------------------------------------------ MIDI clock in (USB) --- */
@@ -576,12 +613,13 @@ static void stop(void)
     eng_stop();
 }
 
-static void rechord(void) { if (active && cur_idx >= 0) play(cur_idx); }
+static void seq_follow(void);
+static void rechord(void) { seq_follow(); if (active && cur_idx >= 0) play(cur_idx); }
 static int latch_on(void) { return set.rhythm || (set.arp_mode && set.arp_latch); }   /* the chord goes on after the key */
 
 /* ------------------------------------------------------------------ chord editor (REC + key) --- */
 static void dirty(void);
-enum { PG_MAIN, PG_FX, PG_ACC, PG_GROOVE, PG_BASS, PG_DECOR, PG_DRUMS, PG_ED1, PG_ED2, PG_ED3, PG_ARP1, PG_ARP2, NPAGE };
+enum { PG_MAIN, PG_FX, PG_ACC, PG_GROOVE, PG_BASS, PG_DECOR, PG_DRUMS, PG_ED1, PG_ED2, PG_ED3, PG_ARP1, PG_ARP2, PG_SEQ1, PG_SEQ2, PG_SEQ3, NPAGE };
 
 static void ed_load_fields(void)
 {
@@ -669,14 +707,183 @@ static void ed_slot_changed(void)         /* the SLOT knob: another preset (unsa
     app_say("PRESET", nm);
 }
 
+/* ------------------------------------------------------------------ chord sequencer (SEQ) --- */
+/* A sequence is up to 32 steps; a step is a key (a chord of the grid in use) with its length, rhythm, voicing, strum and
+ * octave. The engine plays it on the 16th clock; here are the editing, the recording and the sending of the steps. */
+static struct {
+    uint8_t sel, n, step, len, rhy, voi, strum, oct, chord, clr;      /* the knobs' copies of the step under the cursor */
+    uint8_t rec, start_pend, cfg_dirty;
+    uint32_t dirty;                      /* the steps to send to the engine */
+    int play_pos;
+} sq = {0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, -1};
+
+static seq_t *seq_cur(void) { return &set.seq[set.sq_cur < NSEQ ? set.sq_cur : 0]; }
+static int seq_n(void) { int i = seq_cur()->n_idx; return SEQ_N_VAL[i > 2 ? 1 : i]; }
+static int seq_has(void)
+{
+    const seq_t *q = seq_cur();
+    int i, n = seq_n();
+    for (i = 0; i < n; i++) if (q->st[i].key != SEQ_REST) return 1;
+    return 0;
+}
+static void seq_sanitize(void)
+{
+    int q, i;
+    if (set.sq_cur >= NSEQ) set.sq_cur = 0;
+    for (q = 0; q < NSEQ; q++) {
+        seq_t *t = &set.seq[q];
+        if (t->n_idx > 2) t->n_idx = 1;
+        if (t->grid >= NGRID + NCUST) t->grid = 0;
+        if (t->tonic > 11) t->tonic = 0;
+        if (t->rich > 3) t->rich = 0;
+        t->used = t->used ? 1 : 0;
+        for (i = 0; i < 32; i++) {
+            sstep_t *e = &t->st[i];
+            if (e->key >= NKEYS) e->key = SEQ_REST;
+            if (e->len > 7) e->len = 3;
+            if (e->rhythm >= NRHYTHM) e->rhythm = 0;
+            if (e->voicing > 2) e->voicing = 0;
+            if (e->strum > 100) e->strum = 0;
+            if (e->octave < -2 || e->octave > 2) e->octave = 0;
+        }
+    }
+}
+static void seq_load_proxies(void)       /* the knobs show the step under the cursor */
+{
+    const seq_t *q = seq_cur();
+    const sstep_t *e;
+    int n = seq_n();
+    sq.sel = set.sq_cur; sq.n = q->n_idx;
+    if (sq.step >= n) sq.step = (uint8_t)(n - 1);
+    e = &q->st[sq.step];
+    sq.len = e->len; sq.rhy = e->rhythm; sq.voi = e->voicing; sq.strum = e->strum;
+    sq.oct = (uint8_t)(e->octave + 2);
+    sq.chord = e->key == SEQ_REST ? 0 : (uint8_t)(e->key + 1);
+    sq.clr = 0;
+}
+static void seq_compile(int i, seqstep_t *o)             /* a step as the engine plays it */
+{
+    const sstep_t *e = &seq_cur()->st[i & 31];
+    chord_t c;
+    float notes[4], order[4], bass;
+    int k, j, n = 0, used[4] = {0, 0, 0, 0};
+    memset(o, 0, sizeof *o);
+    o->len = SEQ_LEN_STEPS[e->len & 7];
+    o->rhythm = e->rhythm;
+    o->strum = e->strum;
+    if (e->key == SEQ_REST) return;
+    c = build_chord(e->key);
+    c.shift = e->octave * 12;
+    voice_chord(&c, notes);
+    spread(notes, e->voicing);
+    for (j = 0; j < c.n; j++) {
+        int pc = (c.root + c.iv[j]) % 12;
+        for (k = 0; k < 4; k++)
+            if (!used[k] && (int)(notes[k] + 0.5f) % 12 == pc) { order[n++] = notes[k]; used[k] = 1; break; }
+    }
+    for (k = 0; k < 4; k++) if (!used[k]) order[n++] = notes[k];
+    bass = (float)(36 + (c.root + c.bass_off) % 12 + clamp(c.shift, -12, 12));
+    for (k = 0; k < 4; k++) { o->notes[k] = (uint8_t)notes[k]; o->order[k] = (uint8_t)order[k]; }
+    o->bass = (uint8_t)bass;
+}
+static void seq_show(int i)              /* the chord of a step on the screen (the creature, the name), no sound */
+{
+    const sstep_t *e = &seq_cur()->st[i & 31];
+    chord_t c;
+    float notes[4], bass;
+    uint32_t now = plat_ms();
+    int k;
+    if (e->key == SEQ_REST) return;
+    c = build_chord(e->key);
+    c.shift = e->octave * 12;
+    voice_chord(&c, notes);
+    spread(notes, e->voicing);
+    bass = (float)(36 + (c.root + c.bass_off) % 12 + clamp(c.shift, -12, 12));
+    chord_name(&c, chord_txt);
+    for (k = 0; k < 4; k++) { vis[k].from = vis_pitch(k, now); vis[k].to = notes[k]; vis[k].t0 = now; vis[k].dur = 0; }
+    vis[4].from = vis_pitch(4, now); vis[4].to = bass; vis[4].t0 = now; vis[4].dur = 0;
+}
+static void seq_follow(void)             /* the sequence in use goes with the grid, key and richness in use */
+{
+    seq_t *q = seq_cur();
+    q->grid = set.grid; q->tonic = set.key; q->rich = set.rich;
+    sq.dirty = 0xFFFFFFFFu;
+}
+static void seq_sync(void)               /* a few steps a frame to the engine: only while its (short) command queue has room */
+{
+    int i;
+    if (sq.cfg_dirty && eng_cmd_room() > 4) { eng_seq_cfg(seq_n()); sq.cfg_dirty = 0; }
+    for (i = 0; i < 32 && sq.dirty && eng_cmd_room() > 4; i++)
+        if (sq.dirty & (1u << i)) {
+            seqstep_t o;
+            seq_compile(i, &o);
+            eng_seq_step(i, &o);
+            sq.dirty &= ~(1u << i);
+        }
+    if (!sq.dirty && !sq.cfg_dirty && sq.start_pend && eng_cmd_room() > 4) { eng_seq_run(1); sq.start_pend = 0; }
+}
+static void seq_start(void)
+{
+    if (!seq_has()) { app_say("SEQ", "EMPTY"); return; }
+    if (active) stop();
+    sq.dirty = 0xFFFFFFFFu;
+    sq.cfg_dirty = 1;
+    sq.start_pend = 1;
+    app_say("SEQ", "PLAYING");
+}
+static void seq_stop(void)
+{
+    eng_seq_run(0);
+    sq.start_pend = 0;
+    sq.play_pos = -1;
+    stop();
+    send_rhythm();                       /* the sequence changed them: back to the ones on the knobs */
+    send_groove();
+}
+static void seq_poll(void)               /* every frame */
+{
+    int pos, left, len;
+    seq_sync();
+    if (!eng_seq_running()) { sq.play_pos = -1; return; }
+    eng_seq_state(&pos, &left, &len);
+    if (pos != sq.play_pos) {
+        sq.play_pos = pos;
+        if (pos >= 0 && !active) seq_show(pos);
+    }
+}
+static void seq_key(int k)               /* a key while a sequence page is open or REC is armed: the chord goes into a step */
+{
+    seq_t *q = seq_cur();
+    sstep_t *e;
+    int n = seq_n(), slot = sq.step, live = 0;
+    if (sq.rec && eng_seq_running()) {   /* played along: the step under way, or the next one when half of it is gone */
+        int pos, left, len;
+        eng_seq_state(&pos, &left, &len);
+        if (pos < 0) pos = 0;
+        slot = pos;
+        if (len > 0 && (len - left) * 2 > len) slot = (pos + 1) % n;
+        live = 1;
+    }
+    e = &q->st[slot];
+    if (e->key == SEQ_REST) {            /* a new step keeps the sound as it is on the knobs now */
+        e->rhythm = set.rhythm; e->voicing = set.voicing; e->strum = set.strum; e->octave = set.octave;
+    }
+    e->key = (uint8_t)k;
+    q->used = 1;
+    seq_follow();
+    if (!live) { sq.step = (uint8_t)((slot + 1) % n); }
+    seq_load_proxies();
+    dirty();
+}
+
 /* ------------------------------------------------------------------ pages --- */
-static const char *const PAGE_NAME[NPAGE] = {"MAIN", "FX", "CHORDS", "GROOVE", "BASS", "DECOR", "DRUMS", "EDIT", "EDIT", "EDIT", "ARP", "ARP 2"};
-static const uint8_t PAGE_BTN[NPAGE] = {0xFF, B_FX, B_SEL, B_ENV, B_LFO, B_EDIT, B_GLO, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+static const char *const PAGE_NAME[NPAGE] = {"MAIN", "FX", "CHORDS", "GROOVE", "BASS", "DECOR", "DRUMS", "EDIT", "EDIT", "EDIT", "ARP", "ARP 2", "SEQ", "SEQ 2", "SEQ 3"};
+static const uint8_t PAGE_BTN[NPAGE] = {0xFF, B_FX, B_SEL, B_ENV, B_LFO, B_EDIT, B_GLO, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static const uint8_t PAGE_RGB[NPAGE][3] = {{255, 150, 220}, {190, 150, 255}, {120, 230, 255}, {255, 214, 110},
-                                          {140, 240, 150}, {235, 235, 240}, {255, 140, 100}, {255, 96, 96}, {255, 96, 96}, {255, 96, 96}, {110, 255, 200}, {110, 255, 200}};
+                                          {140, 240, 150}, {235, 235, 240}, {255, 140, 100}, {255, 96, 96}, {255, 96, 96}, {255, 96, 96}, {110, 255, 200}, {110, 255, 200}, {255, 205, 90}, {255, 205, 90}, {255, 205, 90}};
 
 enum { KD_PCT, KD_OFF, KD_GLIDE, KD_BPM, KD_BIP, KD_LIST };
-enum { G_NONE, G_PARAMS, G_FX, G_GROOVE, G_DRUMS, G_BASS, G_CHORD, G_DRUMLVL, G_ED, G_EDSCOPE, G_EDSLOT, G_EDPOS, G_EDCH, G_ARP };
+enum { G_NONE, G_PARAMS, G_FX, G_GROOVE, G_DRUMS, G_BASS, G_CHORD, G_DRUMLVL, G_ED, G_EDSCOPE, G_EDSLOT, G_EDPOS, G_EDCH, G_ARP, G_SQSEL, G_SQN, G_SQSTEP, G_SQSET, G_SQCLR };
 typedef struct {
     const char *lab;
     uint8_t *v;
@@ -712,6 +919,13 @@ static const kdef_t KD[NPAGE][4] = {
      {"OCTAVES", &set.arp_oct, 0, 3, KD_LIST, G_ARP, ARP_OCT_NAME}, {"GATE", &set.arp_gate, 10, 100, KD_PCT, G_ARP, 0}},
     {{"SWING", &set.arp_swing, 0, 100, KD_OFF, G_ARP, 0}, {"LATCH", &set.arp_latch, 0, 1, KD_LIST, G_ARP, ONOFF_NAME},
      {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
+    /* the chord sequencer (SEQ button, again for the next page): the sequence, the step, its sound, its chord */
+    {{"PATTERN", &sq.sel, 0, NSEQ - 1, KD_LIST, G_SQSEL, SEQ_PAT_NAME}, {"STEPS", &sq.n, 0, 2, KD_LIST, G_SQN, SEQ_N_NAME},
+     {"STEP", &sq.step, 0, 31, KD_LIST, G_SQSTEP, SEQ_STEP_NAME}, {"LENGTH", &sq.len, 0, 7, KD_LIST, G_SQSET, SEQ_LEN_NAME}},
+    {{"RHYTHM", &sq.rhy, 0, NRHYTHM - 1, KD_LIST, G_SQSET, RHYTHM_NAME}, {"VOICING", &sq.voi, 0, 2, KD_LIST, G_SQSET, VOICING_NAME},
+     {"STRUM", &sq.strum, 0, 100, KD_OFF, G_SQSET, 0}, {"OCTAVE", &sq.oct, 0, 4, KD_LIST, G_SQSET, SEQ_OCT_NAME}},
+    {{"CHORD", &sq.chord, 0, 27, KD_LIST, G_SQSET, SEQ_KEY_NAME}, {"CLEAR", &sq.clr, 0, 2, KD_LIST, G_SQCLR, SEQ_CLR_NAME},
+     {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
 };
 
 static int settings_ok(void)
@@ -737,13 +951,16 @@ void app_init(void)
     }
     {
         int n = plat_store_load(OBJ_SETTINGS, &set, sizeof set);
-        if (n == SET_SIZE_V2) arp_defaults();     /* saved before the arpeggiator existed: all the rest is kept */
+        if (n == SET_SIZE_V2) { arp_defaults(); seq_defaults(); }   /* saved by an older version: all the rest is kept */
+        else if (n == SET_SIZE_V3) seq_defaults();
         else if (n != (int)sizeof set) n = -1;
         if (n < 0 || !settings_ok()) settings_defaults();
     }
     if (set.page >= PG_ED1) set.page = PG_MAIN;      /* the editor never opens by itself */
     cust_sanitize();
+    seq_sanitize();
     eng_init();
+    eng_seq_resolver(rhythm_make);
     send_sound();
     send_rhythm();
     send_groove();
@@ -752,6 +969,7 @@ void app_init(void)
     send_fx();
     send_params();
     send_arp();
+    seq_load_proxies();
 }
 
 void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
@@ -858,6 +1076,40 @@ static const char *grid_label(char *buf)         /* the name of the grid / custo
 static void apply_group(int g)
 {
     switch (g) {
+    case G_SQSEL:                        /* another sequence: it brings its grid, key and richness */
+        set.sq_cur = sq.sel;
+        if (seq_cur()->used) { set.grid = seq_cur()->grid; set.key = seq_cur()->tonic; set.rich = seq_cur()->rich; }
+        sq.step = 0; sq.dirty = 0xFFFFFFFFu; sq.cfg_dirty = 1;
+        seq_load_proxies();
+        rechord();
+        app_say("PATTERN", SEQ_PAT_NAME[sq.sel]);
+        break;
+    case G_SQN: seq_cur()->n_idx = sq.n; sq.cfg_dirty = 1; sq.dirty = 0xFFFFFFFFu; seq_load_proxies(); break;
+    case G_SQSTEP: seq_load_proxies(); seq_show(sq.step); break;
+    case G_SQSET: {
+        sstep_t *e = &seq_cur()->st[sq.step];
+        e->len = sq.len; e->rhythm = sq.rhy; e->voicing = sq.voi; e->strum = sq.strum;
+        e->octave = (int8_t)((int)sq.oct - 2);
+        e->key = sq.chord ? (uint8_t)(sq.chord - 1) : SEQ_REST;
+        if (sq.chord) { seq_cur()->used = 1; seq_follow(); seq_show(sq.step); }
+        sq.dirty |= 1u << sq.step;
+        break;
+    }
+    case G_SQCLR:
+        if (sq.clr) {
+            seq_t *q = seq_cur();
+            int i;
+            for (i = 0; i < 32; i++) {
+                if (sq.clr == 1 && i != sq.step) continue;
+                q->st[i].key = SEQ_REST; q->st[i].len = 3; q->st[i].rhythm = 0; q->st[i].voicing = 0;
+                q->st[i].strum = 0; q->st[i].octave = 0;
+            }
+            if (sq.clr == 2) q->used = 0;
+            sq.dirty = 0xFFFFFFFFu;
+            app_say("CLEARED", sq.clr == 2 ? "PATTERN" : "STEP");
+        }
+        seq_load_proxies();
+        break;
     case G_ARP: send_arp(); if (!latch_on() && held_idx < 0 && active) stop(); break;
     case G_ED: ed_store_fields(); break;
     case G_EDSCOPE: if (ed.p.shared) ed_store_fields(); else ed.dirty = 1; break;
@@ -957,12 +1209,17 @@ static void button(int k)
         dirty();
         return;
     case B_SEQ:
-        if (!shift) { app_say("SEQ", "COMING SOON"); return; }
-        fun(k);                          /* SEL + SEQ: a pirouette */
+        if (shift) { fun(k); return; }   /* SEL + SEQ: a pirouette */
+        ed_close();                      /* SEQ: its pages, one after the other, then the main page */
+        set.page = (uint8_t)(set.page == PG_SEQ1 ? PG_SEQ2 : set.page == PG_SEQ2 ? PG_SEQ3 : set.page == PG_SEQ3 ? PG_MAIN : PG_SEQ1);
+        if (set.page == PG_SEQ1) seq_load_proxies();
+        dirty();
         return;
     case B_PLAY:
         if (!shift) {                    /* PLAY / STOP: the last chord's rhythm or arpeggio */
-            if (active) { stop(); app_say("PLAY", "STOPPED"); }
+            if (eng_seq_running() || sq.start_pend) { seq_stop(); app_say("SEQ", "STOPPED"); }
+            else if (active) { stop(); app_say("PLAY", "STOPPED"); }
+            else if (seq_has()) seq_start();
             else if (last_idx >= 0 && (set.rhythm || set.arp_mode)) { play(last_idx); app_say("PLAY", "STARTED"); }
             else app_say("PLAY", "NEEDS RHYTHM OR ARP");
             return;
@@ -986,12 +1243,14 @@ static void input(void)
     uint32_t keys = plat_keys(), btn = plat_buttons(), k, lit_keys = 0, lit_btn = 0, now = plat_ms();
     int32_t e;
     clock_follow(now);
+    seq_poll();
     btn_now = btn;
     for (k = 0; k < NKEYS; k++) {
         uint32_t bit = 1u << k;
         if ((keys & bit) && !(ui.keys & bit)) {
             /* with a rhythm the chord keeps playing: the same key again stops it */
             if (((btn >> B_REC) & 1u) && !((btn >> B_HOME) & 1u)) { ui.rec_used = 1; ed_open((int)k); dirty(); }   /* REC + key: edit */
+            else if (sq.rec || (set.page >= PG_SEQ1 && set.page <= PG_SEQ3)) seq_key((int)k);   /* the chord into a step */
             if (latch_on() && active && held_idx < 0 && cur_idx == (int)k) stop();
             else { held_idx = (int)k; play((int)k); }
         } else if (!(keys & bit) && (ui.keys & bit) && held_idx == (int)k) {
@@ -1015,7 +1274,11 @@ static void input(void)
             ed.sub = (uint8_t)((ed.sub + 1) % 3);
             set.page = (uint8_t)(PG_ED1 + ed.sub);
             if (ed.sub == 2) ed_load_char();
-        } else app_say("REC", "HOLD + PRESS A KEY");
+        } else {                         /* REC alone: record the keys into the sequence (played along when it runs) */
+            sq.rec ^= 1u;
+            app_say("REC", sq.rec ? "ARMED" : "OFF");
+            if (sq.rec && !eng_seq_running() && !sq.start_pend && seq_has()) seq_start();
+        }
     }
     /* HOME + REC held 3 s: back to the settings of the first start (a countdown; let go before: nothing) */
     if (((btn >> B_HOME) & 1u) && ((btn >> B_REC) & 1u)) {
@@ -1030,7 +1293,10 @@ static void input(void)
             ui.reset_done = 1;
             if (active) stop();
             ed.open = 0;
+            seq_stop();
+            sq.rec = 0; sq.step = 0;
             settings_defaults();
+            seq_load_proxies();
             set.page = page;
             ui.bowl = ui.dark = ui.clean = 0;
             eng_muffle(0.0f);
@@ -1060,7 +1326,7 @@ static void input(void)
     ui.keys = keys;
     ui.btn = btn;
     /* auto-save: 4 s after the last change, and never while a chord plays (a flash write stops the sound) */
-    if (set_dirty && !active && plat_ms() - dirty_at > 4000u) {
+    if (set_dirty && !active && !eng_seq_running() && plat_ms() - dirty_at > 4000u) {
         if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0) set_dirty = 0;
         else dirty_at = plat_ms();
     }
@@ -1068,6 +1334,8 @@ static void input(void)
     if (cur_idx >= 0) lit_keys |= 1u << (uint32_t)cur_idx;
     if (set.page != PG_MAIN && PAGE_BTN[set.page] != 0xFF) lit_btn |= 1u << PAGE_BTN[set.page];
     if (set.arp_mode || set.page == PG_ARP1 || set.page == PG_ARP2) lit_btn |= 1u << B_ARP;
+    if (sq.rec) lit_btn |= 1u << B_REC;
+    if (eng_seq_running() || (set.page >= PG_SEQ1 && set.page <= PG_SEQ3)) lit_btn |= 1u << B_SEQ;
     if (ed.open) {                       /* the editor: REC lit, SAVE lit while there is something to save */
         lit_btn |= 1u << B_REC;
         if (ed.dirty) lit_btn |= 1u << B_SAVE;
@@ -1988,6 +2256,13 @@ static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen r
         cust_name(&ed.p, nm);
         text_cat(t, nm);
         if (ed.dirty) text_cat(t, " *");
+    } else if (set.page >= PG_SEQ1 && set.page <= PG_SEQ3) {      /* pattern, the step under the cursor, the one playing */
+        char b[12];
+        text_cat(t, "P"); int_text(set.sq_cur + 1, b); text_cat(t, b);
+        text_cat(t, "  "); int_text(sq.step + 1, b); text_cat(t, b);
+        text_cat(t, "/"); int_text(seq_n(), b); text_cat(t, b);
+        if (sq.play_pos >= 0) { text_cat(t, " >"); int_text(sq.play_pos + 1, b); text_cat(t, b); }
+        if (sq.rec) text_cat(t, " REC");
     } else {
         text_cat(t, set.rhythm ? RHYTHM_NAME[set.rhythm] : "RHYTHM OFF");
         if (set.drums) text_cat(t, " + DRUMS");
@@ -2054,6 +2329,7 @@ void app_frame(void)
 }
 
 #ifdef PLAT_HOST
+static int atoi_(const char *p) { int v = 0; while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0'); return v; }
 int app_expect(const char *what, int *got)
 {
     if (!strcmp(what, "grid")) *got = set.grid;
@@ -2112,6 +2388,27 @@ int app_expect(const char *what, int *got)
     }
     else if (!strcmp(what, "saveold")) {  /* test: the settings as the version before the arpeggiator saved them, then wiped from RAM */
         plat_store_save(OBJ_SETTINGS, &set, SET_SIZE_V2);
+        memset(&set, 0, sizeof set);
+        *got = 0;
+    }
+    else if (!strcmp(what, "sqrun")) *got = eng_seq_running();
+    else if (!strcmp(what, "hits")) *got = eng_hits();
+    else if (!strcmp(what, "sounding")) *got = eng_level() > 0.02f;
+    else if (!strncmp(what, "sqr", 3) && what[3] >= '0' && what[3] <= '9') *got = set.seq[set.sq_cur].st[atoi_(what + 3) & 31].rhythm;
+    else if (!strcmp(what, "sqpend")) *got = sq.start_pend;
+    else if (!strcmp(what, "sqdirty")) *got = (int)(sq.dirty & 0x7FFFFFFFu);
+    else if (!strcmp(what, "sqhas")) *got = seq_has();
+    else if (!strcmp(what, "actv")) *got = active;
+    else if (!strcmp(what, "sqpos")) *got = sq.play_pos;
+    else if (!strcmp(what, "sqstep")) *got = sq.step;
+    else if (!strcmp(what, "sqrec")) *got = sq.rec;
+    else if (!strcmp(what, "sqcur")) *got = set.sq_cur;
+    else if (!strcmp(what, "sqn")) *got = seq_n();
+    else if (!strcmp(what, "sqused")) *got = seq_cur()->used;
+    else if (!strncmp(what, "sqk", 3)) *got = set.seq[set.sq_cur].st[atoi_(what + 3) & 31].key;
+    else if (!strncmp(what, "sql", 3)) *got = set.seq[set.sq_cur].st[atoi_(what + 3) & 31].len;
+    else if (!strcmp(what, "saveold3")) {  /* test: the settings as the version before the sequencer saved them, then wiped from RAM */
+        plat_store_save(OBJ_SETTINGS, &set, SET_SIZE_V3);
         memset(&set, 0, sizeof set);
         *got = 0;
     }

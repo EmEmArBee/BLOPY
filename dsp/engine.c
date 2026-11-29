@@ -37,7 +37,7 @@ static float *const ap_buf[4] = {ap_buf0, ap_buf1, ap_buf2, ap_buf3};
 
 /* ------------------------------------------------------------------ command queue (main loop -> render) --- */
 enum { CMD_SOUND, CMD_RHYTHM, CMD_CHORD, CMD_STOP, CMD_PARAMS, CMD_FX, CMD_GROOVE, CMD_DRUMS, CMD_BASS, CMD_MUFFLE,
-       CMD_BLIP, CMD_PANIC, CMD_SYNC, CMD_ARP };
+       CMD_BLIP, CMD_PANIC, CMD_SYNC, CMD_ARP, CMD_SQSTEP, CMD_SQCFG, CMD_SQRUN };
 typedef struct {
     uint8_t t;
     union {
@@ -45,6 +45,8 @@ typedef struct {
         rhythm_t r;
         struct { float notes[4], order[4], bass, glide; } c;
         struct { uint8_t mode, rate, octs; float gate, swing; } a;
+        struct { uint8_t idx; seqstep_t s; } q;
+        uint8_t sqv;
         struct { float bpm, cut, q, side; uint8_t drums; } p;
         struct { float rev, del, trem, chorus; } f;
         float m;
@@ -139,8 +141,14 @@ static struct {
         uint32_t tick;
         float pend, pvel, pgate;        /* a tick that waits (swing, the second 1/32) */
     } ar;
+    struct {                            /* chord sequencer: a chord per step, each a number of 16ths long */
+        uint8_t on, n;
+        int pos, left, len;
+        seqstep_t st[32];
+    } sq;
+    void (*sq_res)(int, rhythm_t *);    /* the rhythm of an index, given by the app */
     float vmute[4];                     /* the voices heard: all, or only voice 0 (louder) with the arpeggiator */
-    volatile int arp_ticks;
+    volatile int arp_ticks, nhits;
     volatile int last_hit;
     volatile uint32_t last_hit_ms;
     float level;
@@ -178,6 +186,21 @@ static inline float osc(int w, float ph, float dt)
 /* ------------------------------------------------------------------ main-loop API --- */
 void eng_sound(const sound_t *p) { cmd_t c; c.t = CMD_SOUND; c.u.s = *p; push(&c); }
 void eng_rhythm(const rhythm_t *r) { cmd_t c; c.t = CMD_RHYTHM; c.u.r = *r; push(&c); }
+void eng_seq_step(int idx, const seqstep_t *st)
+{
+    cmd_t c;
+    c.t = CMD_SQSTEP;
+    c.u.q.idx = (uint8_t)(idx & 31);
+    c.u.q.s = *st;
+    push(&c);
+}
+void eng_seq_cfg(int n) { cmd_t c; c.t = CMD_SQCFG; c.u.sqv = (uint8_t)(n < 1 ? 1 : n > 32 ? 32 : n); push(&c); }
+void eng_seq_run(int on) { cmd_t c; c.t = CMD_SQRUN; c.u.sqv = (uint8_t)(on != 0); push(&c); }
+void eng_seq_state(int *pos, int *left, int *len) { *pos = E.sq.pos; *left = E.sq.left; *len = E.sq.len; }
+int eng_seq_running(void) { return E.sq.on; }
+int eng_cmd_room(void) { uint32_t h = cq_head, t = cq_tail; return (int)((t + QN - h - 1u) % QN); }
+void eng_seq_resolver(void (*fn)(int, rhythm_t *)) { E.sq_res = fn; }
+
 void eng_arp(int mode, int rate, int octs, float gate, float swing)
 {
     cmd_t c;
@@ -246,6 +269,7 @@ int eng_last_hit(uint32_t *at_ms)
 }
 float eng_level(void) { return E.level; }
 int eng_arp_ticks(void) { return E.arp_ticks; }
+int eng_hits(void) { return E.nhits; }
 
 static inline float rndu(void) { return 0.5f + 0.5f * rnd(); }
 static uint32_t now_ms(void) { return (uint32_t)((float)E.samples * (1000.0f / SR)); }
@@ -347,6 +371,7 @@ static void midi_retarget(void)
 
 static void hit(float vel, float gate_s, float atk)
 {
+    E.nhits++;
     const sound_t *p = &E.p;
     int i;
     if (E.fade_left > 0.0f && E.pending) {
@@ -396,7 +421,7 @@ static void start_transport(void)
 }
 
 /* the transport runs while chords play a rhythm (with the drums), or the bass a motif */
-static int need_run(void) { return E.active && (E.ar.mode || !E.rh.hold || E.bmotif >= MOTIF_CONTRE); }   /* rhythm OFF: no drums */
+static int need_run(void) { return E.sq.on || (E.active && (E.ar.mode || !E.rh.hold || E.bmotif >= MOTIF_CONTRE)); }   /* rhythm OFF: no drums */
 static void check_run(void)
 {
     if (need_run()) { if (!E.running) start_transport(); }
@@ -417,6 +442,42 @@ static void bass_hit(float gate_s, int oct)
     E.bfenv = 1.0f;
     if (!E.mvel) E.mvel = 100;
     midi_bass_on();
+}
+
+static void chord_cmd(const float *notes, const float *order, float bass, float glide);
+static void check_run(void);
+static void chord_stop(void)            /* the chord lets go (the clock may go on) */
+{
+    E.active = 0;
+    E.ar.pend = 0.0f;
+    if (E.stage >= 1 && E.stage <= 3) E.gate_left = 0.0f;
+    if (E.bstage >= 1 && E.bstage <= 2) E.bgate = 0.0f;
+}
+/* ------------------------------------------------------------------ chord sequencer --- */
+static void seq_step(void)              /* on every 16th: the next step when the one playing is over */
+{
+    if (E.sq.left <= 0) {
+        const seqstep_t *st;
+        E.sq.pos = E.sq.pos < 0 ? 0 : (E.sq.pos + 1) % (E.sq.n ? E.sq.n : 1);
+        st = &E.sq.st[E.sq.pos];
+        E.sq.len = E.sq.left = st->len < 1 ? 1 : st->len;
+        if (!st->notes[0]) chord_stop();                 /* a rest */
+        else {
+            float n[4], o[4];
+            int i;
+            for (i = 0; i < 4; i++) { n[i] = (float)st->notes[i]; o[i] = (float)st->order[i]; }
+            int was = E.active;
+            if (E.sq_res && st->rhythm != 255) { rhythm_t r; E.sq_res(st->rhythm, &r); E.rh = r; }
+            E.strum = (float)st->strum * 0.01f;
+            chord_cmd(n, o, (float)st->bass, 0.0f);
+            /* from a rhythm to a held chord: nothing would strike it (a change of rhythm does, in CMD_RHYTHM) */
+            if (E.rh.hold && !E.ar.mode) {
+                if (E.pending) { E.retrig = 1; E.gate_left = 1e9f; E.vel = 1.0f; }     /* the fresh hit after the quick fade */
+                else if (was && E.e <= 0.002f) hit(1.0f, 1e9f, 0.0f);
+            }
+        }
+    }
+    E.sq.left--;
 }
 
 /* ------------------------------------------------------------------ arpeggiator --- */
@@ -524,6 +585,7 @@ static void on_step(void)
         }
         if (E.dr.r[i] > 0.0f) { E.r_env = 1.0f; E.r_gain = E.dr.r[i] * E.dr_l; E.r_ph1 = E.r_ph2 = 0.0f; }
     }
+    if (E.sq.on) seq_step();
     if (E.active && E.ar.mode) arp_step(i, sl);
     if (E.active && !E.rh.hold && !E.ar.mode) {
         float v = E.rh.v[i];
@@ -628,10 +690,14 @@ static void run_commands(void)
             break;
         }
         case CMD_STOP:
-            E.active = 0;
-            E.ar.pend = 0.0f;
-            if (E.stage >= 1 && E.stage <= 3) E.gate_left = 0.0f;
-            if (E.bstage >= 1 && E.bstage <= 2) E.bgate = 0.0f;
+            chord_stop();
+            check_run();
+            break;
+        case CMD_SQSTEP: E.sq.st[c->u.q.idx & 31] = c->u.q.s; break;
+        case CMD_SQCFG: E.sq.n = c->u.sqv; break;
+        case CMD_SQRUN:
+            if (c->u.sqv) { E.sq.on = 1; E.sq.pos = -1; E.sq.left = 0; E.sq.len = 0; }
+            else { E.sq.on = 0; E.sq.pos = -1; E.sq.left = 0; chord_stop(); }
             check_run();
             break;
         case CMD_PARAMS:
@@ -712,6 +778,7 @@ void eng_init(void)
     E.bsound = BASS_ROND; E.blevel = 0.6f; E.bcut = 600.0f;
     for (i = 0; i < 4; i++) { E.sg[i] = 1.0f; E.vmute[i] = 1.0f; }
     E.ar.octs = 1; E.ar.gate = 0.6f; E.ar.div = 2; E.ar.dir = 1;
+    E.sq.n = 16; E.sq.pos = -1;
     E.dl_time = 0.75f * 60.0f / 118.0f * SR;
     E.p.engine = ENGINE_SUB; E.p.sus = 1.0f; E.p.atk = 0.01f; E.p.rel = 0.5f; E.p.dec = 0.3f; E.p.level = 1.0f;
     E.p.bass = 0.45f; E.p.mix2 = 0.5f; E.p.ratio = 1.0f; E.p.idx = 1.0f; E.p.idec = 0.4f; E.p.bright = 0.6f;

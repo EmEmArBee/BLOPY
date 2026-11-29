@@ -352,15 +352,11 @@ tap HOME
 wait 700
 expect page 0
 expect edopen 0
-# REC alone, outside the editor, arms the recording of the keys into the sequence (and again: off)
+# REC alone, outside the editor, only says what to do
 tap REC
 wait 100
 expect edopen 0
 expect page 0
-expect sqrec 1
-tap REC
-wait 100
-expect sqrec 0
 # REC + key: the editor opens for that key, on the first custom preset
 press REC
 wait 30
@@ -594,7 +590,7 @@ expect c0root 5
 expect arpmode 0
 expect page 0
 
-# ===== BLOPY chord sequencer: SEQ button =====
+# ===== BLOPY chord sequencer: SEQ button, a few boxes =====
 tap HOME
 wait 700
 expect page 0
@@ -610,39 +606,81 @@ expect page 14
 tap SEQ
 wait 50
 expect page 0
-# step entry: on the SEQ page a key writes its chord into the step under the cursor, and the cursor moves on
+# 4 boxes to start with; a key puts its chord in the box under the cursor (knob 1 moves it)
 tap SEQ
 wait 50
-turn K2 -1
-wait 30
-expect sqn 8
+expect sqn 4
 expect sqk0 255
 key 7 down
 wait 80
 key 7 up
 wait 50
+expect sqk0 7
+expect sqstep 0
+turn K1 1
+wait 30
+expect sqstep 1
 key 9 down
 wait 80
 key 9 up
 wait 50
+turn K1 1
+wait 30
 key 11 down
 wait 80
 key 11 up
 wait 50
+turn K1 1
+wait 30
 key 12 down
 wait 80
 key 12 up
-wait 100
-expect sqk0 7
+wait 50
 expect sqk1 9
 expect sqk2 11
 expect sqk3 12
-expect sqk4 255
-expect sqstep 4
 expect sqused 1
+# the same key again empties the box (a switch)
+key 12 down
+wait 80
+key 12 up
+wait 50
+expect sqk3 255
+key 12 down
+wait 80
+key 12 up
+wait 50
+expect sqk3 12
+# BOXES (knob 4): from 1 to 16
+turn K4 -2
+wait 30
+expect sqn 2
+turn K4 2
+wait 30
+expect sqn 4
+# each box a quarter long (LENGTH, knob 2: the default is a bar)
+turn K1 3
+wait 30
+expect sqstep 3
+turn K2 -2
+wait 30
+turn K1 -1
+wait 30
+turn K2 -2
+wait 30
+turn K1 -1
+wait 30
+turn K2 -2
+wait 30
+turn K1 -1
+wait 30
+turn K2 -2
+wait 30
+expect sql0 2
+expect sql3 2
 tap HOME
 wait 700
-# PLAY / STOP: the sequence on the 16th clock, a chord every quarter
+# PLAY / STOP: the boxes on the 16th clock, a chord every quarter
 tap PLAY
 wait 1800
 expect sqrun 1
@@ -657,76 +695,60 @@ reboot
 wait 1000
 expect sqk0 7
 expect sqk3 12
-expect sqn 8
-# live: REC while it plays writes the key into the step under way (or the next, when half of it is gone)
-tap PLAY
-wait 2450
-tap REC
-wait 50
-expect sqrec 1
-key 14 down
-wait 80
-key 14 up
-wait 980
-key 2 down
-wait 80
-key 2 up
-wait 100
-expect sqk5 14
-expect sqk6 255
-expect sqk7 2
-tap REC
-wait 50
-expect sqrec 0
-tap PLAY
-wait 300
-expect sqrun 0
-# clear the step under the cursor (page 3), then another pattern is empty and the first one is back
-tap SEQ
-wait 50
-turn K3 -31
-wait 30
-turn K3 7
-wait 30
-expect sqstep 7
+expect sqn 4
+# the slots (third page): SAVE does the action chosen: save, reset the pattern, load it back
 tap SEQ
 wait 50
 tap SEQ
 wait 50
+tap SEQ
+wait 50
+expect page 14
+expect slused 0
 turn K2 1
 wait 30
-expect sqk7 255
-tap HOME
-wait 700
-tap SEQ
-wait 50
-turn K1 1
+tap SAVE
+wait 100
+expect slused 1
+expect slk0 7
+turn K2 1
 wait 30
-expect sqcur 1
+tap SAVE
+wait 100
 expect sqk0 255
-turn K1 -1
+expect sqused 0
+turn K2 -2
 wait 30
-expect sqcur 0
+tap SAVE
+wait 100
 expect sqk0 7
+expect sqk3 12
 tap HOME
 wait 700
-# a step with a rhythm, then a step held: the held chord must strike when its step begins (it was silent once)
+# a drone: one box, struck once and not again at every bar
 tap SEQ
 wait 50
-turn K1 1
+turn K4 -3
 wait 30
-expect sqcur 1
-turn K2 -1
+expect sqn 1
+tap HOME
+wait 700
+tap PLAY
+wait 3000
+expect hits 1
+tap PLAY
+wait 300
+tap SEQ
+wait 50
+turn K4 3
 wait 30
-key 7 down
-wait 80
-key 7 up
+expect sqn 4
+tap HOME
+wait 700
+# a box with a rhythm, then a box held: the held chord must strike when its box begins (it was silent once)
+tap SEQ
 wait 50
-key 9 down
-wait 80
-key 9 up
-wait 50
-turn K3 -5
+turn K1 -5
 wait 30
 tap SEQ
 wait 50
@@ -737,7 +759,7 @@ tap HOME
 wait 700
 tap SEQ
 wait 50
-turn K3 1
+turn K1 1
 wait 30
 tap SEQ
 wait 50
@@ -747,17 +769,10 @@ tap HOME
 wait 700
 tap PLAY
 wait 800
-expect hits 11
+expect hits 4
 expect sounding 1
 tap PLAY
 wait 600
-tap SEQ
-wait 50
-turn K1 -1
-wait 30
-expect sqcur 0
-tap HOME
-wait 700
 # a save from before the sequencer (560 bytes) still loads: the arpeggiator and the presets stay, the sequences are empty
 tap ARP
 wait 50

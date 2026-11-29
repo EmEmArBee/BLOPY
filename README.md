@@ -14,16 +14,14 @@ Fork of **Blop by Obsimo** (OSR-Experiment/OSR-1, GPL-3.0-only) for the M-VAVE F
   pattern is the mask: a rest is a rest, its velocities are the arpeggio's. STRUM does nothing while the arpeggio plays.
 - **PLAY / STOP** starts the last chord's rhythm or arpeggio again, or stops it.
 - Fixed: the same key in two octaves could play exactly the same notes (F#, Bb...).
-- **Chord sequencer.** SEQ opens its 3 pages (again: the next page, then back to main). 4 patterns of 8, 16 or 32 steps.
-  Page 1: PATTERN, STEPS, STEP (the cursor), LENGTH (1/16 .. 1 bar). Page 2, for the step under the cursor: RHYTHM, VOICING,
-  STRUM, OCTAVE. Page 3: CHORD (rest or a key, F3 .. G5), CLEAR (the step or the whole pattern).
-  - Step by step: on a SEQ page a key writes its chord into the step under the cursor and the cursor moves on.
-  - Live: REC alone arms the recording (REC lit); the keys then go into the step playing, or the next one when half of it is gone.
+- **Chord sequencer (boxes).** SEQ opens its 3 pages (again: the next page, then back to main). The screen shows the boxes of the
+  pattern, 4 to start with. Page 1: BOX (the cursor), LENGTH (1/16 .. 4 bars, a bar to start with), VOICING, BOXES (how many, 1 to
+  16: one box is a drone). A key on the keyboard puts its chord in the box under the cursor; the same key again empties it (a
+  box with no chord is silence). Page 2, for the box under the cursor: RHYTHM, STRUM, OCTAVE. Page 3: SLOT (1-4) and ACTION
+  (load, save, reset the pattern), done with the SAVE button.
   - PLAY / STOP starts and stops it (on the 16th clock, so with the tempo and the MIDI clock); the arpeggiator works on its chords.
-  - A pattern keeps the grid, key and richness it was made with, and takes them back when you choose it.
-  - The steps are played by the engine itself (dsp/engine.c), so the changes of chord are in time.
-
-The original README (French) follows.
+  - A pattern keeps the grid, key and richness it was made with, and takes them back when you load it.
+  - The boxes are played by the engine itself (dsp/engine.c), so the changes of chord are in time.
 
 ---
 

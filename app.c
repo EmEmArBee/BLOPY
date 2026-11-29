@@ -55,9 +55,11 @@ typedef struct {
     uint8_t cslot, rsv[2];                      /* the custom preset REC + key edits from a built-in grid */
     cust_t cust[NCUST];
     uint8_t arp_mode, arp_rate, arp_oct, arp_gate, arp_swing, arp_latch;   /* the arpeggiator (added after the editor) */
-    uint8_t sq_cur;                      /* the chord sequences (added after the arpeggiator) */
-    seq_t seq[NSEQ];
+    uint8_t sq_cur;                      /* the chord sequencer (added after the arpeggiator); sq_cur is not used any more */
+    seq_t seq[NSEQ];                     /* its 4 slots */
+    seq_t sq_work;                       /* and the pattern being made and played */
 } settings_t;
+#define SET_SIZE_V4 1348                 /* ... the sequencer with 4 patterns of steps (its data is dropped) */
 #define SET_SIZE_V3 560                  /* ... and before the sequencer */
 #define SET_SIZE_V2 552                  /* sizeof the settings before the arpeggiator: those saves still load */
 static settings_t set;
@@ -71,15 +73,19 @@ static struct {
     cust_t p;
 } ed;
 static void cust_defaults(void);
+static void seq_blank(seq_t *t)         /* an empty pattern: 4 boxes, each a bar, no chord */
+{
+    int i;
+    memset(t, 0, sizeof *t);
+    t->n_idx = 3;
+    for (i = 0; i < 32; i++) { t->st[i].key = SEQ_REST; t->st[i].len = 4; }
+}
 static void seq_defaults(void)
 {
-    int q, i;
-    memset(set.seq, 0, sizeof set.seq);
+    int q;
     set.sq_cur = 0;
-    for (q = 0; q < NSEQ; q++) {
-        set.seq[q].n_idx = 1;
-        for (i = 0; i < 32; i++) { set.seq[q].st[i].key = SEQ_REST; set.seq[q].st[i].len = 3; }
-    }
+    for (q = 0; q < NSEQ; q++) seq_blank(&set.seq[q]);
+    seq_blank(&set.sq_work);
 }
 static void arp_defaults(void) { set.arp_mode = 0; set.arp_rate = 2; set.arp_oct = 0; set.arp_gate = 60; set.arp_swing = 0; set.arp_latch = 0; }
 
@@ -165,13 +171,11 @@ static const char *const SCOPE_NAME[2] = {"THIS KEY", "ALL OCT"};
 static const char *const ARP_MODE_NAME[6] = {"OFF", "UP", "DOWN", "UP-DOWN", "RANDOM", "PLAYED"};
 static const char *const ARP_RATE_NAME[4] = {"1/4", "1/8", "1/16", "1/32"};
 static const char *const ARP_OCT_NAME[4] = {"1", "2", "3", "4"};
-static const char *const SEQ_LEN_NAME[8] = {"1/16", "1/8", "1/8.", "1/4", "1/4.", "1/2", "1/2.", "1 BAR"};
-static const uint8_t SEQ_LEN_STEPS[8] = {1, 2, 3, 4, 6, 8, 12, 16};
-static const char *const SEQ_N_NAME[3] = {"8", "16", "32"};
-static const uint8_t SEQ_N_VAL[3] = {8, 16, 32};
+static const char *const SEQ_LEN_NAME[7] = {"1/16", "1/8", "1/4", "1/2", "1 BAR", "2 BARS", "4 BARS"};
+static const uint8_t SEQ_LEN_STEPS[7] = {1, 2, 4, 8, 16, 32, 64};
 static const char *const SEQ_PAT_NAME[NSEQ] = {"1", "2", "3", "4"};
 static const char *const SEQ_OCT_NAME[5] = {"-2", "-1", "0", "+1", "+2"};
-static const char *const SEQ_CLR_NAME[3] = {"-", "STEP", "ALL"};
+static const char *const SEQ_ACT_NAME[3] = {"LOAD", "SAVE", "RESET"};
 static const char *const SEQ_STEP_NAME[32] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
     "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32"};
 static const char *const SEQ_KEY_NAME[28] = {"REST", "F3", "Gb3", "G3", "Ab3", "A3", "Bb3", "B3", "C4", "Db4", "D4", "Eb4", "E4",
@@ -708,17 +712,18 @@ static void ed_slot_changed(void)         /* the SLOT knob: another preset (unsa
 }
 
 /* ------------------------------------------------------------------ chord sequencer (SEQ) --- */
-/* A sequence is up to 32 steps; a step is a key (a chord of the grid in use) with its length, rhythm, voicing, strum and
- * octave. The engine plays it on the 16th clock; here are the editing, the recording and the sending of the steps. */
+/* The pattern being made and played: 1 to 16 boxes, each a chord (a key of the grid in use, or nothing = silence) with its
+ * length, voicing, rhythm, strum and octave. The engine plays them on the 16th clock one after the other; one box is a
+ * drone. The 4 slots (set.seq) keep patterns to load. */
 static struct {
-    uint8_t sel, n, step, len, rhy, voi, strum, oct, chord, clr;      /* the knobs' copies of the step under the cursor */
-    uint8_t rec, start_pend, cfg_dirty;
-    uint32_t dirty;                      /* the steps to send to the engine */
+    uint8_t step, n, len, voi, rhy, strum, oct, slot, act;      /* the knobs' copies of the box under the cursor */
+    uint8_t start_pend, cfg_dirty;
+    uint32_t dirty;                      /* the boxes to send to the engine */
     int play_pos;
-} sq = {0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, -1};
+} sq = {0, 3, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, -1};
 
-static seq_t *seq_cur(void) { return &set.seq[set.sq_cur < NSEQ ? set.sq_cur : 0]; }
-static int seq_n(void) { int i = seq_cur()->n_idx; return SEQ_N_VAL[i > 2 ? 1 : i]; }
+static seq_t *seq_cur(void) { return &set.sq_work; }
+static int seq_n(void) { int i = seq_cur()->n_idx; return i > 15 ? 4 : i + 1; }
 static int seq_has(void)
 {
     const seq_t *q = seq_cur();
@@ -726,49 +731,49 @@ static int seq_has(void)
     for (i = 0; i < n; i++) if (q->st[i].key != SEQ_REST) return 1;
     return 0;
 }
-static void seq_sanitize(void)
+static void seq_fix(seq_t *t)
 {
-    int q, i;
-    if (set.sq_cur >= NSEQ) set.sq_cur = 0;
-    for (q = 0; q < NSEQ; q++) {
-        seq_t *t = &set.seq[q];
-        if (t->n_idx > 2) t->n_idx = 1;
-        if (t->grid >= NGRID + NCUST) t->grid = 0;
-        if (t->tonic > 11) t->tonic = 0;
-        if (t->rich > 3) t->rich = 0;
-        t->used = t->used ? 1 : 0;
-        for (i = 0; i < 32; i++) {
-            sstep_t *e = &t->st[i];
-            if (e->key >= NKEYS) e->key = SEQ_REST;
-            if (e->len > 7) e->len = 3;
-            if (e->rhythm >= NRHYTHM) e->rhythm = 0;
-            if (e->voicing > 2) e->voicing = 0;
-            if (e->strum > 100) e->strum = 0;
-            if (e->octave < -2 || e->octave > 2) e->octave = 0;
-        }
+    int i;
+    if (t->n_idx > 15) t->n_idx = 3;
+    if (t->grid >= NGRID + NCUST) t->grid = 0;
+    if (t->tonic > 11) t->tonic = 0;
+    if (t->rich > 3) t->rich = 0;
+    t->used = t->used ? 1 : 0;
+    for (i = 0; i < 32; i++) {
+        sstep_t *e = &t->st[i];
+        if (e->key >= NKEYS) e->key = SEQ_REST;
+        if (e->len > 6) e->len = 4;
+        if (e->rhythm >= NRHYTHM) e->rhythm = 0;
+        if (e->voicing > 2) e->voicing = 0;
+        if (e->strum > 100) e->strum = 0;
+        if (e->octave < -2 || e->octave > 2) e->octave = 0;
     }
 }
-static void seq_load_proxies(void)       /* the knobs show the step under the cursor */
+static void seq_sanitize(void)
+{
+    int q;
+    for (q = 0; q < NSEQ; q++) seq_fix(&set.seq[q]);
+    seq_fix(&set.sq_work);
+}
+static void seq_load_proxies(void)       /* the knobs show the box under the cursor */
 {
     const seq_t *q = seq_cur();
     const sstep_t *e;
     int n = seq_n();
-    sq.sel = set.sq_cur; sq.n = q->n_idx;
+    sq.n = q->n_idx;
     if (sq.step >= n) sq.step = (uint8_t)(n - 1);
     e = &q->st[sq.step];
     sq.len = e->len; sq.rhy = e->rhythm; sq.voi = e->voicing; sq.strum = e->strum;
     sq.oct = (uint8_t)(e->octave + 2);
-    sq.chord = e->key == SEQ_REST ? 0 : (uint8_t)(e->key + 1);
-    sq.clr = 0;
 }
-static void seq_compile(int i, seqstep_t *o)             /* a step as the engine plays it */
+static void seq_compile(int i, seqstep_t *o)             /* a box as the engine plays it */
 {
     const sstep_t *e = &seq_cur()->st[i & 31];
     chord_t c;
     float notes[4], order[4], bass;
     int k, j, n = 0, used[4] = {0, 0, 0, 0};
     memset(o, 0, sizeof *o);
-    o->len = SEQ_LEN_STEPS[e->len & 7];
+    o->len = SEQ_LEN_STEPS[e->len > 6 ? 4 : e->len];
     o->rhythm = e->rhythm;
     o->strum = e->strum;
     if (e->key == SEQ_REST) return;
@@ -786,7 +791,7 @@ static void seq_compile(int i, seqstep_t *o)             /* a step as the engine
     for (k = 0; k < 4; k++) { o->notes[k] = (uint8_t)notes[k]; o->order[k] = (uint8_t)order[k]; }
     o->bass = (uint8_t)bass;
 }
-static void seq_show(int i)              /* the chord of a step on the screen (the creature, the name), no sound */
+static void seq_show(int i)              /* the chord of a box on the screen (the creature, the name), no sound */
 {
     const sstep_t *e = &seq_cur()->st[i & 31];
     chord_t c;
@@ -803,13 +808,13 @@ static void seq_show(int i)              /* the chord of a step on the screen (t
     for (k = 0; k < 4; k++) { vis[k].from = vis_pitch(k, now); vis[k].to = notes[k]; vis[k].t0 = now; vis[k].dur = 0; }
     vis[4].from = vis_pitch(4, now); vis[4].to = bass; vis[4].t0 = now; vis[4].dur = 0;
 }
-static void seq_follow(void)             /* the sequence in use goes with the grid, key and richness in use */
+static void seq_follow(void)             /* the pattern goes with the grid, key and richness in use */
 {
     seq_t *q = seq_cur();
     q->grid = set.grid; q->tonic = set.key; q->rich = set.rich;
     sq.dirty = 0xFFFFFFFFu;
 }
-static void seq_sync(void)               /* a few steps a frame to the engine: only while its (short) command queue has room */
+static void seq_sync(void)               /* a few boxes a frame to the engine: only while its (short) command queue has room */
 {
     int i;
     if (sq.cfg_dirty && eng_cmd_room() > 4) { eng_seq_cfg(seq_n()); sq.cfg_dirty = 0; }
@@ -851,28 +856,44 @@ static void seq_poll(void)               /* every frame */
         if (pos >= 0 && !active) seq_show(pos);
     }
 }
-static void seq_key(int k)               /* a key while a sequence page is open or REC is armed: the chord goes into a step */
+static void seq_key(int k)               /* a key on a SEQ page: its chord goes into the box under the cursor; the same key again empties it */
 {
     seq_t *q = seq_cur();
-    sstep_t *e;
-    int n = seq_n(), slot = sq.step, live = 0;
-    if (sq.rec && eng_seq_running()) {   /* played along: the step under way, or the next one when half of it is gone */
-        int pos, left, len;
-        eng_seq_state(&pos, &left, &len);
-        if (pos < 0) pos = 0;
-        slot = pos;
-        if (len > 0 && (len - left) * 2 > len) slot = (pos + 1) % n;
-        live = 1;
+    sstep_t *e = &q->st[sq.step];
+    if (e->key == k) e->key = SEQ_REST;
+    else {
+        if (e->key == SEQ_REST) {        /* a new box keeps the sound as it is on the knobs now */
+            e->rhythm = set.rhythm; e->voicing = set.voicing; e->strum = set.strum; e->octave = set.octave;
+        }
+        e->key = (uint8_t)k;
+        q->used = 1;
     }
-    e = &q->st[slot];
-    if (e->key == SEQ_REST) {            /* a new step keeps the sound as it is on the knobs now */
-        e->rhythm = set.rhythm; e->voicing = set.voicing; e->strum = set.strum; e->octave = set.octave;
-    }
-    e->key = (uint8_t)k;
-    q->used = 1;
     seq_follow();
-    if (!live) { sq.step = (uint8_t)((slot + 1) % n); }
     seq_load_proxies();
+    dirty();
+}
+static void seq_slot_action(void)        /* SAVE on the third page: the action chosen for the slot chosen */
+{
+    if (sq.act == 0) {                   /* LOAD */
+        if (!set.seq[sq.slot].used) { app_say("SLOT", "EMPTY"); return; }
+        set.sq_work = set.seq[sq.slot];
+        if (set.sq_work.used) { set.grid = set.sq_work.grid; set.key = set.sq_work.tonic; set.rich = set.sq_work.rich; }
+        app_say("LOADED", SEQ_PAT_NAME[sq.slot]);
+    } else if (sq.act == 1) {            /* SAVE */
+        set.seq[sq.slot] = set.sq_work;
+        set.seq[sq.slot].used = 1;
+        app_say("SAVED", SEQ_PAT_NAME[sq.slot]);
+        dirty();
+        return;
+    } else {                             /* RESET: the pattern being made */
+        seq_blank(&set.sq_work);
+        app_say("RESET", "PATTERN");
+    }
+    sq.step = 0;
+    sq.dirty = 0xFFFFFFFFu;
+    sq.cfg_dirty = 1;
+    seq_load_proxies();
+    if (sq.act == 0) rechord();
     dirty();
 }
 
@@ -883,7 +904,7 @@ static const uint8_t PAGE_RGB[NPAGE][3] = {{255, 150, 220}, {190, 150, 255}, {12
                                           {140, 240, 150}, {235, 235, 240}, {255, 140, 100}, {255, 96, 96}, {255, 96, 96}, {255, 96, 96}, {110, 255, 200}, {110, 255, 200}, {255, 205, 90}, {255, 205, 90}, {255, 205, 90}};
 
 enum { KD_PCT, KD_OFF, KD_GLIDE, KD_BPM, KD_BIP, KD_LIST };
-enum { G_NONE, G_PARAMS, G_FX, G_GROOVE, G_DRUMS, G_BASS, G_CHORD, G_DRUMLVL, G_ED, G_EDSCOPE, G_EDSLOT, G_EDPOS, G_EDCH, G_ARP, G_SQSEL, G_SQN, G_SQSTEP, G_SQSET, G_SQCLR };
+enum { G_NONE, G_PARAMS, G_FX, G_GROOVE, G_DRUMS, G_BASS, G_CHORD, G_DRUMLVL, G_ED, G_EDSCOPE, G_EDSLOT, G_EDPOS, G_EDCH, G_ARP, G_SQN, G_SQSTEP, G_SQSET };
 typedef struct {
     const char *lab;
     uint8_t *v;
@@ -919,12 +940,12 @@ static const kdef_t KD[NPAGE][4] = {
      {"OCTAVES", &set.arp_oct, 0, 3, KD_LIST, G_ARP, ARP_OCT_NAME}, {"GATE", &set.arp_gate, 10, 100, KD_PCT, G_ARP, 0}},
     {{"SWING", &set.arp_swing, 0, 100, KD_OFF, G_ARP, 0}, {"LATCH", &set.arp_latch, 0, 1, KD_LIST, G_ARP, ONOFF_NAME},
      {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
-    /* the chord sequencer (SEQ button, again for the next page): the sequence, the step, its sound, its chord */
-    {{"PATTERN", &sq.sel, 0, NSEQ - 1, KD_LIST, G_SQSEL, SEQ_PAT_NAME}, {"STEPS", &sq.n, 0, 2, KD_LIST, G_SQN, SEQ_N_NAME},
-     {"STEP", &sq.step, 0, 31, KD_LIST, G_SQSTEP, SEQ_STEP_NAME}, {"LENGTH", &sq.len, 0, 7, KD_LIST, G_SQSET, SEQ_LEN_NAME}},
-    {{"RHYTHM", &sq.rhy, 0, NRHYTHM - 1, KD_LIST, G_SQSET, RHYTHM_NAME}, {"VOICING", &sq.voi, 0, 2, KD_LIST, G_SQSET, VOICING_NAME},
-     {"STRUM", &sq.strum, 0, 100, KD_OFF, G_SQSET, 0}, {"OCTAVE", &sq.oct, 0, 4, KD_LIST, G_SQSET, SEQ_OCT_NAME}},
-    {{"CHORD", &sq.chord, 0, 27, KD_LIST, G_SQSET, SEQ_KEY_NAME}, {"CLEAR", &sq.clr, 0, 2, KD_LIST, G_SQCLR, SEQ_CLR_NAME},
+    /* the chord sequencer (SEQ button, again for the next page): the box and its chord settings, its sound, the slots */
+    {{"BOX", &sq.step, 0, 15, KD_LIST, G_SQSTEP, SEQ_STEP_NAME}, {"LENGTH", &sq.len, 0, 6, KD_LIST, G_SQSET, SEQ_LEN_NAME},
+     {"VOICING", &sq.voi, 0, 2, KD_LIST, G_SQSET, VOICING_NAME}, {"BOXES", &sq.n, 0, 15, KD_LIST, G_SQN, SEQ_STEP_NAME}},
+    {{"RHYTHM", &sq.rhy, 0, NRHYTHM - 1, KD_LIST, G_SQSET, RHYTHM_NAME}, {"STRUM", &sq.strum, 0, 100, KD_OFF, G_SQSET, 0},
+     {"OCTAVE", &sq.oct, 0, 4, KD_LIST, G_SQSET, SEQ_OCT_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
+    {{"SLOT", &sq.slot, 0, NSEQ - 1, KD_LIST, G_NONE, SEQ_PAT_NAME}, {"ACTION", &sq.act, 0, 2, KD_LIST, G_NONE, SEQ_ACT_NAME},
      {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
 };
 
@@ -952,7 +973,7 @@ void app_init(void)
     {
         int n = plat_store_load(OBJ_SETTINGS, &set, sizeof set);
         if (n == SET_SIZE_V2) { arp_defaults(); seq_defaults(); }   /* saved by an older version: all the rest is kept */
-        else if (n == SET_SIZE_V3) seq_defaults();
+        else if (n == SET_SIZE_V3 || n == SET_SIZE_V4) seq_defaults();
         else if (n != (int)sizeof set) n = -1;
         if (n < 0 || !settings_ok()) settings_defaults();
     }
@@ -1076,40 +1097,23 @@ static const char *grid_label(char *buf)         /* the name of the grid / custo
 static void apply_group(int g)
 {
     switch (g) {
-    case G_SQSEL:                        /* another sequence: it brings its grid, key and richness */
-        set.sq_cur = sq.sel;
-        if (seq_cur()->used) { set.grid = seq_cur()->grid; set.key = seq_cur()->tonic; set.rich = seq_cur()->rich; }
-        sq.step = 0; sq.dirty = 0xFFFFFFFFu; sq.cfg_dirty = 1;
+    case G_SQN:
+        seq_cur()->n_idx = sq.n;
+        sq.cfg_dirty = 1; sq.dirty = 0xFFFFFFFFu;
         seq_load_proxies();
-        rechord();
-        app_say("PATTERN", SEQ_PAT_NAME[sq.sel]);
         break;
-    case G_SQN: seq_cur()->n_idx = sq.n; sq.cfg_dirty = 1; sq.dirty = 0xFFFFFFFFu; seq_load_proxies(); break;
-    case G_SQSTEP: seq_load_proxies(); seq_show(sq.step); break;
+    case G_SQSTEP:
+        if (sq.step >= seq_n()) sq.step = (uint8_t)(seq_n() - 1);
+        seq_load_proxies();
+        seq_show(sq.step);
+        break;
     case G_SQSET: {
         sstep_t *e = &seq_cur()->st[sq.step];
         e->len = sq.len; e->rhythm = sq.rhy; e->voicing = sq.voi; e->strum = sq.strum;
         e->octave = (int8_t)((int)sq.oct - 2);
-        e->key = sq.chord ? (uint8_t)(sq.chord - 1) : SEQ_REST;
-        if (sq.chord) { seq_cur()->used = 1; seq_follow(); seq_show(sq.step); }
         sq.dirty |= 1u << sq.step;
         break;
     }
-    case G_SQCLR:
-        if (sq.clr) {
-            seq_t *q = seq_cur();
-            int i;
-            for (i = 0; i < 32; i++) {
-                if (sq.clr == 1 && i != sq.step) continue;
-                q->st[i].key = SEQ_REST; q->st[i].len = 3; q->st[i].rhythm = 0; q->st[i].voicing = 0;
-                q->st[i].strum = 0; q->st[i].octave = 0;
-            }
-            if (sq.clr == 2) q->used = 0;
-            sq.dirty = 0xFFFFFFFFu;
-            app_say("CLEARED", sq.clr == 2 ? "PATTERN" : "STEP");
-        }
-        seq_load_proxies();
-        break;
     case G_ARP: send_arp(); if (!latch_on() && held_idx < 0 && active) stop(); break;
     case G_ED: ed_store_fields(); break;
     case G_EDSCOPE: if (ed.p.shared) ed_store_fields(); else ed.dirty = 1; break;
@@ -1191,6 +1195,7 @@ static void button(int k)
     case B_SAVE:
         if (!shift) {
             if (ed.open) ed_save();
+            else if (set.page == PG_SEQ3) seq_slot_action();
             else app_say("SAVE", "REC + KEY TO EDIT");
             return;
         }
@@ -1250,7 +1255,7 @@ static void input(void)
         if ((keys & bit) && !(ui.keys & bit)) {
             /* with a rhythm the chord keeps playing: the same key again stops it */
             if (((btn >> B_REC) & 1u) && !((btn >> B_HOME) & 1u)) { ui.rec_used = 1; ed_open((int)k); dirty(); }   /* REC + key: edit */
-            else if (sq.rec || (set.page >= PG_SEQ1 && set.page <= PG_SEQ3)) seq_key((int)k);   /* the chord into a step */
+            else if (set.page >= PG_SEQ1 && set.page <= PG_SEQ3) seq_key((int)k);   /* the chord into a box */
             if (latch_on() && active && held_idx < 0 && cur_idx == (int)k) stop();
             else { held_idx = (int)k; play((int)k); }
         } else if (!(keys & bit) && (ui.keys & bit) && held_idx == (int)k) {
@@ -1274,11 +1279,7 @@ static void input(void)
             ed.sub = (uint8_t)((ed.sub + 1) % 3);
             set.page = (uint8_t)(PG_ED1 + ed.sub);
             if (ed.sub == 2) ed_load_char();
-        } else {                         /* REC alone: record the keys into the sequence (played along when it runs) */
-            sq.rec ^= 1u;
-            app_say("REC", sq.rec ? "ARMED" : "OFF");
-            if (sq.rec && !eng_seq_running() && !sq.start_pend && seq_has()) seq_start();
-        }
+        } else app_say("REC", "HOLD + PRESS A KEY");
     }
     /* HOME + REC held 3 s: back to the settings of the first start (a countdown; let go before: nothing) */
     if (((btn >> B_HOME) & 1u) && ((btn >> B_REC) & 1u)) {
@@ -1294,7 +1295,7 @@ static void input(void)
             if (active) stop();
             ed.open = 0;
             seq_stop();
-            sq.rec = 0; sq.step = 0;
+            sq.step = 0;
             settings_defaults();
             seq_load_proxies();
             set.page = page;
@@ -1334,7 +1335,6 @@ static void input(void)
     if (cur_idx >= 0) lit_keys |= 1u << (uint32_t)cur_idx;
     if (set.page != PG_MAIN && PAGE_BTN[set.page] != 0xFF) lit_btn |= 1u << PAGE_BTN[set.page];
     if (set.arp_mode || set.page == PG_ARP1 || set.page == PG_ARP2) lit_btn |= 1u << B_ARP;
-    if (sq.rec) lit_btn |= 1u << B_REC;
     if (eng_seq_running() || (set.page >= PG_SEQ1 && set.page <= PG_SEQ3)) lit_btn |= 1u << B_SEQ;
     if (ed.open) {                       /* the editor: REC lit, SAVE lit while there is something to save */
         lit_btn |= 1u << B_REC;
@@ -2228,6 +2228,34 @@ static void draw_top_text(void)
         cv_text(232 - text_w(&FONT_S, NOTE[set.key]), 19, &FONT_S, NOTE[set.key], RGB(200, 196, 210));
 }
 
+static void draw_seq_boxes(void)         /* in the second canvas: the boxes of the pattern, the cursor outlined, the one playing lit */
+{
+    const seq_t *q = seq_cur();
+    int n = seq_n(), cols = n <= 8 ? n : 8, rows = n <= 8 ? 1 : 2, i;
+    int32_t gap = 4, w = (228 - gap * (cols - 1)) / cols, h = rows == 1 ? 38 : 25, y0 = rows == 1 ? 14 : 6;
+    uint16_t pc = page_col();
+    for (i = 0; i < n; i++) {
+        const sstep_t *e = &q->st[i];
+        int32_t x = 6 + (i % cols) * (w + gap), y = y0 + (i / cols) * (h + gap), tw;
+        int playing = i == sq.play_pos;
+        char nm[16];
+        cv_rect(x, y, w, h, playing ? pc : e->key == SEQ_REST ? RGB(22, 24, 34) : RGB(54, 58, 92));
+        if (i == sq.step) {              /* the cursor */
+            cv_rect(x, y, w, 2, RGB(250, 250, 255)); cv_rect(x, y + h - 2, w, 2, RGB(250, 250, 255));
+            cv_rect(x, y, 2, h, RGB(250, 250, 255)); cv_rect(x + w - 2, y, 2, h, RGB(250, 250, 255));
+        }
+        if (e->key == SEQ_REST) { nm[0] = '-'; nm[1] = 0; }
+        else {
+            chord_t c = build_chord(e->key);
+            chord_name(&c, nm);
+            if (text_w(&FONT_XS, nm) > w - 4) nm[3] = 0;           /* a long name: its first letters */
+            if (text_w(&FONT_XS, nm) > w - 4) nm[2] = 0;
+        }
+        tw = text_w(&FONT_XS, nm);
+        cv_text(x + (w - tw) / 2, y + (h - 15) / 2, &FONT_XS, nm, playing ? RGB(0, 0, 0) : RGB(235, 235, 245));
+    }
+}
+
 static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen row 120 */
 {
     int k;
@@ -2235,6 +2263,7 @@ static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen r
     uint16_t pc = page_col();
     char t[32], tag[16];
     const char *tn = PAGE_NAME[set.page];
+    if (set.page >= PG_SEQ1 && set.page <= PG_SEQ3) draw_seq_boxes();
     if (set.page >= PG_ED1 && set.page <= PG_ED3) {            /* EDIT <note of the key> <page letter> */
         int kk = ed.key + 5;
         char o[2], l[3];
@@ -2256,13 +2285,11 @@ static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen r
         cust_name(&ed.p, nm);
         text_cat(t, nm);
         if (ed.dirty) text_cat(t, " *");
-    } else if (set.page >= PG_SEQ1 && set.page <= PG_SEQ3) {      /* pattern, the step under the cursor, the one playing */
+    } else if (set.page >= PG_SEQ1 && set.page <= PG_SEQ3) {      /* the box under the cursor of how many, the one playing */
         char b[12];
-        text_cat(t, "P"); int_text(set.sq_cur + 1, b); text_cat(t, b);
-        text_cat(t, "  "); int_text(sq.step + 1, b); text_cat(t, b);
+        text_cat(t, "BOX "); int_text(sq.step + 1, b); text_cat(t, b);
         text_cat(t, "/"); int_text(seq_n(), b); text_cat(t, b);
         if (sq.play_pos >= 0) { text_cat(t, " >"); int_text(sq.play_pos + 1, b); text_cat(t, b); }
-        if (sq.rec) text_cat(t, " REC");
     } else {
         text_cat(t, set.rhythm ? RHYTHM_NAME[set.rhythm] : "RHYTHM OFF");
         if (set.drums) text_cat(t, " + DRUMS");
@@ -2394,19 +2421,20 @@ int app_expect(const char *what, int *got)
     else if (!strcmp(what, "sqrun")) *got = eng_seq_running();
     else if (!strcmp(what, "hits")) *got = eng_hits();
     else if (!strcmp(what, "sounding")) *got = eng_level() > 0.02f;
-    else if (!strncmp(what, "sqr", 3) && what[3] >= '0' && what[3] <= '9') *got = set.seq[set.sq_cur].st[atoi_(what + 3) & 31].rhythm;
+    else if (!strncmp(what, "sqr", 3) && what[3] >= '0' && what[3] <= '9') *got = seq_cur()->st[atoi_(what + 3) & 31].rhythm;
     else if (!strcmp(what, "sqpend")) *got = sq.start_pend;
     else if (!strcmp(what, "sqdirty")) *got = (int)(sq.dirty & 0x7FFFFFFFu);
     else if (!strcmp(what, "sqhas")) *got = seq_has();
     else if (!strcmp(what, "actv")) *got = active;
     else if (!strcmp(what, "sqpos")) *got = sq.play_pos;
     else if (!strcmp(what, "sqstep")) *got = sq.step;
-    else if (!strcmp(what, "sqrec")) *got = sq.rec;
-    else if (!strcmp(what, "sqcur")) *got = set.sq_cur;
+    else if (!strcmp(what, "sqslot")) *got = sq.slot;
+    else if (!strcmp(what, "slused")) *got = set.seq[sq.slot].used;
+    else if (!strcmp(what, "slk0")) *got = set.seq[sq.slot].st[0].key;
     else if (!strcmp(what, "sqn")) *got = seq_n();
     else if (!strcmp(what, "sqused")) *got = seq_cur()->used;
-    else if (!strncmp(what, "sqk", 3)) *got = set.seq[set.sq_cur].st[atoi_(what + 3) & 31].key;
-    else if (!strncmp(what, "sql", 3)) *got = set.seq[set.sq_cur].st[atoi_(what + 3) & 31].len;
+    else if (!strncmp(what, "sqk", 3)) *got = seq_cur()->st[atoi_(what + 3) & 31].key;
+    else if (!strncmp(what, "sql", 3)) *got = seq_cur()->st[atoi_(what + 3) & 31].len;
     else if (!strcmp(what, "saveold3")) {  /* test: the settings as the version before the sequencer saved them, then wiped from RAM */
         plat_store_save(OBJ_SETTINGS, &set, SET_SIZE_V3);
         memset(&set, 0, sizeof set);

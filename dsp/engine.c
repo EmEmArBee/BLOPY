@@ -456,6 +456,7 @@ static void chord_stop(void)            /* the chord lets go (the clock may go o
 /* ------------------------------------------------------------------ chord sequencer --- */
 static void seq_step(void)              /* on every 16th: the next step when the one playing is over */
 {
+    if (E.sq.left <= 0 && E.sq.n == 1 && E.sq.pos == 0) E.sq.left = E.sq.len;       /* one step: a drone, not struck again */
     if (E.sq.left <= 0) {
         const seqstep_t *st;
         E.sq.pos = E.sq.pos < 0 ? 0 : (E.sq.pos + 1) % (E.sq.n ? E.sq.n : 1);
@@ -693,7 +694,10 @@ static void run_commands(void)
             chord_stop();
             check_run();
             break;
-        case CMD_SQSTEP: E.sq.st[c->u.q.idx & 31] = c->u.q.s; break;
+        case CMD_SQSTEP:
+            E.sq.st[c->u.q.idx & 31] = c->u.q.s;
+            if (E.sq.on && E.sq.n == 1 && (c->u.q.idx & 31) == 0) { E.sq.pos = -1; E.sq.left = 0; }   /* the drone changed: strike it anew */
+            break;
         case CMD_SQCFG: E.sq.n = c->u.sqv; break;
         case CMD_SQRUN:
             if (c->u.sqv) { E.sq.on = 1; E.sq.pos = -1; E.sq.left = 0; E.sq.len = 0; }

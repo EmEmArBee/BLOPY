@@ -113,6 +113,8 @@ static struct {
     float fade_len, fade_left;
     uint8_t pending, retrig;
     float pend_notes[4], pend_bass;
+    uint8_t snd_pend, snd_hit;          /* a new sound waits for the quick fade to end (no click), then strikes */
+    sound_t snd_new;
     /* lfo, noise */
     float wob_ph;
     uint32_t rng;
@@ -656,7 +658,21 @@ static void run_commands(void)
     while (cq_tail != cq_head) {
         const cmd_t *c = &cq[cq_tail];
         switch (c->t) {
-        case CMD_SOUND: E.p = c->u.s; break;
+        case CMD_SOUND:
+            if (E.snd_pend) { E.snd_new = c->u.s; break; }              /* (one already waits: the last one counts) */
+            if (E.e > 0.002f) {         /* sounding: the same quick fade as a chord change, the new sound after it */
+                E.snd_new = c->u.s;
+                E.snd_pend = 1;
+                if (!E.pending) {
+                    int k;
+                    for (k = 0; k < 4; k++) E.pend_notes[k] = E.v[k].target;
+                    E.pend_bass = E.btarget;
+                    E.retrig = E.stage >= 1 && E.stage <= 3;
+                    E.pending = 1;
+                }
+                if (E.fade_left <= 0.0f) E.fade_left = E.fade_len;
+            } else E.p = c->u.s;
+            break;
         case CMD_RHYTHM:
             E.rh = c->u.r;
             if (E.active) {
@@ -747,6 +763,11 @@ static void run_commands(void)
         }
         __asm__ volatile("" ::: "memory");
         cq_tail = (cq_tail + 1u) % QN;
+    }
+    if (E.snd_pend && !E.pending && E.fade_left <= 0.0f) {     /* the fade is over: the new sound, and the chord strikes again */
+        E.p = E.snd_new;
+        E.snd_pend = 0;
+        if (E.snd_hit) { E.snd_hit = 0; hit(E.vel, fm_maxf(E.gate_left, SR * 0.04f), 0.0f); }
     }
 }
 
@@ -934,7 +955,8 @@ void eng_render(int32_t *lr, uint32_t n, float gain)
                         E.pending = 0;
                         set_notes(E.pend_notes, E.pend_bass, 0.0f);
                         E.e = 0.0f;
-                        if (E.retrig) hit(E.vel, fm_maxf(E.gate_left, SR * 0.04f), 0.0f);
+                        if (E.snd_pend) { E.snd_hit = (uint8_t)(E.retrig && !E.ar.mode); E.stage = 0; midi_chord_off(); }   /* the new sound, at the next block */
+                        else if (E.retrig) hit(E.vel, fm_maxf(E.gate_left, SR * 0.04f), 0.0f);
                         else { E.stage = 0; midi_chord_off(); }
                         fade = 0.0f;
                         for (i = 0; i < 4; i++) {   /* the new notes' increments right away */

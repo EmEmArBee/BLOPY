@@ -807,3 +807,29 @@ release SEL
 wait 100
 expect diag 0
 
+
+# a new sound while a chord sounds goes through the quick fade (no click): the chord strikes again with the new sound;
+# when nothing sounds, the sound just changes
+tap HOME
+wait 700
+tap ARP
+wait 50
+turn K1 -5
+wait 30
+expect arpmode 0
+tap HOME
+wait 700
+key 7 down
+wait 400
+expect hits 1
+turn PRESET 1
+wait 100
+expect hits 2
+turn PRESET 1
+wait 100
+expect hits 3
+key 7 up
+wait 300
+turn PRESET 1
+wait 100
+expect hits 3

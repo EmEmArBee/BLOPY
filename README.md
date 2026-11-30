@@ -3,6 +3,9 @@
 Fork of **Blop by Obsimo** (OSR-Experiment/OSR-1, GPL-3.0-only) for the M-VAVE FM-1. Same sound engine, same aquarium, plus:
 
 - **SEL is a shift key.** A short tap on SEL is still the CHORDS page. SEL + SAVE / ARP / SEQ / PLAY / REC give the old fun functions (bowl, light, pirouette, picture only, food).
+- **Load readout.** SEL + HOME shows (and hides) a line on the screen: CPU (the audio load in % of the time a block has), PK (the
+  worst block of the last second, in %), OV (blocks over 90 % since boot), XR (audio underruns since boot). Over 100 means a
+  crackle. Useful to see what makes it crackle: watch PK and XR while you change sound, play, or run the arpeggiator.
 - **Chord editor.** Hold REC and press a key: the editor opens for that key (HOME leaves it, REC alone goes to the next of its 3 pages, SAVE stores).
   Page A: ROOT, QUALITY (maj, min, sus2, sus4, dim, aug), 3RD on/off, 5TH on/off. Page B: EXTRA (7, maj7, 6, add9, 9, maj9, 6/9),
   INVERSION, OCTAVES (this key only / all octaves), PRESET (1-8). Page C: the preset name, letter by letter.

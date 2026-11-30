@@ -785,3 +785,25 @@ expect arpmode 2
 expect c0used 1
 expect sqk0 255
 expect sqused 0
+
+# SEL + HOME: the load readout (CPU, the peak block, blocks over 90 %, underruns), on and off
+tap HOME
+wait 700
+expect diag 0
+press SEL
+wait 30
+tap HOME
+wait 30
+release SEL
+wait 100
+expect diag 1
+expect page 0
+shot diag.png
+press SEL
+wait 30
+tap HOME
+wait 30
+release SEL
+wait 100
+expect diag 0
+

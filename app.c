@@ -993,9 +993,17 @@ void app_init(void)
     seq_load_proxies();
 }
 
+/* the load readout (SEL + HOME): how long each audio block took, its peak over a second, and how often it was over 90 % of
+ * the time it has (a block is 256 frames: 5.8 ms) */
+static volatile uint32_t dg_max_us, dg_over;
+static uint32_t dg_peak_pct, dg_at;
 void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
 {
+    uint32_t t0 = plat_ticks24(), us;
     eng_render(lr, n, (float)master_q12 * (1.0f / 4096.0f) * 8300000.0f);
+    us = (plat_ticks24() - t0) / PLAT_TICKS_PER_US;
+    if (us > dg_max_us) dg_max_us = us;
+    if (us * 10u > n * 1000000u / 44100u * 9u) dg_over++;
 }
 
 void app_panic(void) { eng_panic(); }
@@ -1006,7 +1014,7 @@ static struct {
     uint32_t msg_until;
     uint32_t keys, btn;
     uint32_t frame_at, home_at;
-    uint8_t help, help_drawn, home_long;
+    uint8_t help, help_drawn, home_long, diag;
     uint32_t reset_at;                   /* HOME + REC held since (0: not) */
     uint8_t reset_shown, reset_done;
     uint8_t bowl, dark, clean;           /* fun: the bowl view, the light off, no info on the screen */
@@ -1191,7 +1199,10 @@ static void button(int k)
             return;
         }
     switch (k) {
-    case B_HOME: ui.home_at = plat_ms(); ui.home_long = 0; return;    /* acts on release (held = help) */
+    case B_HOME:
+        if (shift) { ui.diag ^= 1u; ui.home_at = plat_ms(); ui.home_long = 1; return; }   /* SEL + HOME: the load readout */
+        ui.home_at = plat_ms(); ui.home_long = 0;
+        return;                          /* acts on release (held = help) */
     case B_SAVE:
         if (!shift) {
             if (ed.open) ed_save();
@@ -1248,6 +1259,11 @@ static void input(void)
     uint32_t keys = plat_keys(), btn = plat_buttons(), k, lit_keys = 0, lit_btn = 0, now = plat_ms();
     int32_t e;
     clock_follow(now);
+    if (now - dg_at >= 1000u) {          /* the peak block of the last second, in % of the time a block has */
+        dg_peak_pct = dg_max_us * 100u / (APP_BLOCK * 1000000u / 44100u);
+        dg_max_us = 0;
+        dg_at = now;
+    }
     seq_poll();
     btn_now = btn;
     for (k = 0; k < NKEYS; k++) {
@@ -2226,6 +2242,16 @@ static void draw_top_text(void)
     cv_text(8, 9, &FONT_L, chord, active ? RGB(250, 248, 252) : RGB(170, 166, 180));
     if (set.grid < NGRID)                /* the key only means something for the built-in grids */
         cv_text(232 - text_w(&FONT_S, NOTE[set.key]), 19, &FONT_S, NOTE[set.key], RGB(200, 196, 210));
+    if (ui.diag) {                       /* CPU: the platform's load, PK: the peak block, OV: blocks over 90 %, XR: underruns */
+        char t[40], b[12];
+        t[0] = 0;
+        text_cat(t, "CPU "); int_text((int32_t)plat_cpu_pct(), b); text_cat(t, b);
+        text_cat(t, " PK "); int_text((int32_t)dg_peak_pct, b); text_cat(t, b);
+        text_cat(t, " OV "); int_text((int32_t)dg_over, b); text_cat(t, b);
+        text_cat(t, " XR "); int_text((int32_t)plat_xruns(), b); text_cat(t, b);
+        cv_rect(2, 104, text_w(&FONT_T, t) + 6, 13, RGB(0, 0, 0));
+        cv_text(5, 105, &FONT_T, t, RGB(255, 230, 90));
+    }
 }
 
 static void draw_seq_boxes(void)         /* in the second canvas: the boxes of the pattern, the cursor outlined, the one playing lit */
@@ -2440,6 +2466,7 @@ int app_expect(const char *what, int *got)
         memset(&set, 0, sizeof set);
         *got = 0;
     }
+    else if (!strcmp(what, "diag")) *got = ui.diag;
     else if (!strcmp(what, "arpmode")) *got = set.arp_mode;
     else if (!strcmp(what, "arpticks")) *got = eng_arp_ticks();
     else if (!strcmp(what, "arpoff")) *got = (int)__builtin_offsetof(settings_t, arp_mode);

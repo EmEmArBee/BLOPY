@@ -27,6 +27,7 @@
 #include "engine.h"
 #include "data.h"
 #include "patterns.h"
+#include "lagoon.h"                   /* the music of PaperLagoon (dsp/lagoon.c): LAGOON, PLAY + REC */
 
 /* ------------------------------------------------------------------ settings --- */
 #define SET_MAGIC 0x42505931u            /* "BPY1" (BLOPY: custom chord presets) */
@@ -58,7 +59,10 @@ typedef struct {
     uint8_t sq_cur;                      /* the chord sequencer (added after the arpeggiator); sq_cur is not used any more */
     seq_t seq[NSEQ];                     /* its 4 slots */
     seq_t sq_work;                       /* and the pattern being made and played */
+    uint8_t lgp[P_NPARAMS];              /* LAGOON: the music's parameters (each minus its lowest value) and its world */
+    uint8_t lg_world;
 } settings_t;
+#define SET_SIZE_V5 1544                 /* ... the sequencer with its slots and the pattern in work, before LAGOON */
 #define SET_SIZE_V4 1348                 /* ... the sequencer with 4 patterns of steps (its data is dropped) */
 #define SET_SIZE_V3 560                  /* ... and before the sequencer */
 #define SET_SIZE_V2 552                  /* sizeof the settings before the arpeggiator: those saves still load */
@@ -87,6 +91,12 @@ static void seq_defaults(void)
     for (q = 0; q < NSEQ; q++) seq_blank(&set.seq[q]);
     seq_blank(&set.sq_work);
 }
+static void lg_defaults(void)
+{
+    int i;
+    for (i = 0; i < P_NPARAMS; i++) set.lgp[i] = (uint8_t)(en_param_info(i)->def - en_param_info(i)->lo);
+    set.lg_world = 0;
+}
 static void arp_defaults(void) { set.arp_mode = 0; set.arp_rate = 2; set.arp_oct = 0; set.arp_gate = 60; set.arp_swing = 0; set.arp_latch = 0; }
 
 static void settings_defaults(void)
@@ -103,6 +113,7 @@ static void settings_defaults(void)
     cust_defaults();
     arp_defaults();
     seq_defaults();
+    lg_defaults();
 }
 
 static float glide_s(void) { return set.glide < 1u ? 0.0f : (float)set.glide * 0.015f; }
@@ -623,7 +634,7 @@ static int latch_on(void) { return set.rhythm || (set.arp_mode && set.arp_latch)
 
 /* ------------------------------------------------------------------ chord editor (REC + key) --- */
 static void dirty(void);
-enum { PG_MAIN, PG_FX, PG_ACC, PG_GROOVE, PG_BASS, PG_DECOR, PG_DRUMS, PG_ED1, PG_ED2, PG_ED3, PG_ARP1, PG_ARP2, PG_SEQ1, PG_SEQ2, PG_SEQ3, NPAGE };
+enum { PG_MAIN, PG_FX, PG_ACC, PG_GROOVE, PG_BASS, PG_DECOR, PG_DRUMS, PG_ED1, PG_ED2, PG_ED3, PG_ARP1, PG_ARP2, PG_SEQ1, PG_SEQ2, PG_SEQ3, PG_LG1, PG_LG2, PG_LG3, PG_LG4, PG_LG5, PG_LG6, NPAGE };
 
 static void ed_load_fields(void)
 {
@@ -897,14 +908,88 @@ static void seq_slot_action(void)        /* SAVE on the third page: the action c
     dirty();
 }
 
-/* ------------------------------------------------------------------ pages --- */
-static const char *const PAGE_NAME[NPAGE] = {"MAIN", "FX", "CHORDS", "GROOVE", "BASS", "DECOR", "DRUMS", "EDIT", "EDIT", "EDIT", "ARP", "ARP 2", "SEQ", "SEQ 2", "SEQ 3"};
-static const uint8_t PAGE_BTN[NPAGE] = {0xFF, B_FX, B_SEL, B_ENV, B_LFO, B_EDIT, B_GLO, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-static const uint8_t PAGE_RGB[NPAGE][3] = {{255, 150, 220}, {190, 150, 255}, {120, 230, 255}, {255, 214, 110},
-                                          {140, 240, 150}, {235, 235, 240}, {255, 140, 100}, {255, 96, 96}, {255, 96, 96}, {255, 96, 96}, {110, 255, 200}, {110, 255, 200}, {255, 205, 90}, {255, 205, 90}, {255, 205, 90}};
+/* ------------------------------------------------------------------ LAGOON (PLAY + REC) --- */
+/* The music of PaperLagoon (dsp/lagoon.c: the worlds, the hidden state, the scales, the memory) played by this engine's
+ * voices, with this engine's sounds and effects. The keys offer to the music and sound a chord (or a note, when the
+ * sequencer has chords); REC held takes a phrase in, REC touched goes to the next page, PLAY + REC leaves. */
+static struct {
+    uint8_t on, page, rec, paused;
+    uint32_t key_at;                     /* the last key (the big name shows its chord, then the music's root) */
+} lg;
+static const char *lg_world_names[EN_NWORLD];
+static const char *const TRANS_NAME[25] = {"-12", "-11", "-10", "-9", "-8", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0",
+    "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11", "+12"};
+static const uint8_t LG_MAP[6][4] = {{P_DENSITY, P_BRIGHT, 255, 255}, {P_REPEAT, P_CHANGE, P_LENGTH, P_MEMORY},
+                                      {P_DRIFT, P_OFFER, P_TEMPO, P_TRANSPOSE}, {P_BREATH, P_TIDE, P_TURN, P_PACE},
+                                      {P_CH_LEVEL, P_CH_BUSY, P_CH_SPREAD, P_CH_WANDER}, {255, 255, 255, 255}};
+static void lg_sanitize(void)
+{
+    int i;
+    for (i = 0; i < P_NPARAMS; i++) {
+        int span = en_param_info(i)->hi - en_param_info(i)->lo;
+        if (set.lgp[i] > span) set.lgp[i] = (uint8_t)(en_param_info(i)->def - en_param_info(i)->lo);
+    }
+    if (set.lg_world >= EN_NWORLD) set.lg_world = 0;
+}
+static void lg_enter(void)
+{
+    int i;
+    if (eng_seq_running() || sq.start_pend) seq_stop();
+    if (active) stop();
+    ed_close();
+    eng_arp(0, 2, 1, 0.6f, 0.0f);        /* the arpeggiator rests while the music has the voices */
+    eng_lagoon(1);
+    en_seed(plat_ms());
+    for (i = 0; i < P_NPARAMS; i++) en_set(i, set.lgp[i] + en_param_info(i)->lo);
+    en_set_world_now(set.lg_world);
+    en_play(1);
+    lg.on = 1; lg.page = 0; lg.rec = 0; lg.paused = 0;
+    set.page = PG_LG1;
+    app_say("LAGOON", en_world_name(set.lg_world));
+}
+static void lg_exit(void)
+{
+    if (lg.rec) en_rec(0);
+    lg.on = 0; lg.rec = 0;
+    en_panic();
+    eng_lagoon(0);
+    send_arp();
+    send_rhythm();
+    set.page = PG_MAIN;
+    app_say("LAGOON", "OFF");
+}
+static void lg_toggle(void) { if (lg.on) lg_exit(); else lg_enter(); dirty(); }
+static void lg_next_page(void)           /* REC touched and let go */
+{
+    lg.page = (uint8_t)((lg.page + 1) % 6);
+    set.page = (uint8_t)(PG_LG1 + lg.page);
+}
+static void lg_key(int k)                /* a key: it offers to the music, and sounds */
+{
+    lg.key_at = plat_ms();
+    if (lg.rec) { en_rec_note(53 + k); return; }     /* a phrase being played in: the note is kept for the music */
+    en_offer(k, 100);
+    if (seq_has()) { eng_lnote(53 + k, 0.7f, 2.0f); return; }       /* the sequencer has chords: the keys play notes */
+    {
+        chord_t c = build_chord(k);
+        float notes[4];
+        int i;
+        voice_chord(&c, notes);
+        spread(notes, set.voicing);
+        for (i = 0; i < 4; i++) eng_lnote((int)(notes[i] + 0.5f), 0.55f, 2.5f);
+    }
+}
+static void play_action(void);
 
-enum { KD_PCT, KD_OFF, KD_GLIDE, KD_BPM, KD_BIP, KD_LIST };
-enum { G_NONE, G_PARAMS, G_FX, G_GROOVE, G_DRUMS, G_BASS, G_CHORD, G_DRUMLVL, G_ED, G_EDSCOPE, G_EDSLOT, G_EDPOS, G_EDCH, G_ARP, G_SQN, G_SQSTEP, G_SQSET };
+/* ------------------------------------------------------------------ pages --- */
+static const char *const PAGE_NAME[NPAGE] = {"MAIN", "FX", "CHORDS", "GROOVE", "BASS", "DECOR", "DRUMS", "EDIT", "EDIT", "EDIT", "ARP", "ARP 2", "SEQ", "SEQ 2", "SEQ 3", "LAGOON", "SEQ", "ENV", "LFO", "CHORDS", "WORLD"};
+static const uint8_t PAGE_BTN[NPAGE] = {0xFF, B_FX, B_SEL, B_ENV, B_LFO, B_EDIT, B_GLO, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+static const uint8_t PAGE_RGB[NPAGE][3] = {{255, 150, 220}, {190, 150, 255}, {120, 230, 255}, {255, 214, 110},
+                                          {140, 240, 150}, {235, 235, 240}, {255, 140, 100}, {255, 96, 96}, {255, 96, 96}, {255, 96, 96}, {110, 255, 200}, {110, 255, 200}, {255, 205, 90}, {255, 205, 90}, {255, 205, 90},
+                                          {90, 205, 235}, {90, 205, 235}, {90, 205, 235}, {90, 205, 235}, {90, 205, 235}, {90, 205, 235}};
+
+enum { KD_PCT, KD_OFF, KD_GLIDE, KD_BPM, KD_BIP, KD_LIST, KD_NUM };
+enum { G_NONE, G_PARAMS, G_FX, G_GROOVE, G_DRUMS, G_BASS, G_CHORD, G_DRUMLVL, G_ED, G_EDSCOPE, G_EDSLOT, G_EDPOS, G_EDCH, G_ARP, G_SQN, G_SQSTEP, G_SQSET, G_LG, G_LGW };
 typedef struct {
     const char *lab;
     uint8_t *v;
@@ -947,6 +1032,19 @@ static const kdef_t KD[NPAGE][4] = {
      {"OCTAVE", &sq.oct, 0, 4, KD_LIST, G_SQSET, SEQ_OCT_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
     {{"SLOT", &sq.slot, 0, NSEQ - 1, KD_LIST, G_NONE, SEQ_PAT_NAME}, {"ACTION", &sq.act, 0, 2, KD_LIST, G_NONE, SEQ_ACT_NAME},
      {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
+    /* LAGOON: the music's pages (REC walks them); the effects on the first are this engine's */
+    {{"DENSITY", &set.lgp[P_DENSITY], 0, 100, KD_NUM, G_LG, 0}, {"BRIGHT", &set.lgp[P_BRIGHT], 0, 100, KD_NUM, G_LG, 0},
+     {"REVERB", &set.reverb, 0, 100, KD_PCT, G_FX, 0}, {"DELAY", &set.delay, 0, 100, KD_OFF, G_FX, 0}},
+    {{"REPEAT", &set.lgp[P_REPEAT], 0, 100, KD_NUM, G_LG, 0}, {"CHANGE", &set.lgp[P_CHANGE], 0, 100, KD_NUM, G_LG, 0},
+     {"LENGTH", &set.lgp[P_LENGTH], 0, 100, KD_NUM, G_LG, 0}, {"MEMORY", &set.lgp[P_MEMORY], 0, 100, KD_NUM, G_LG, 0}},
+    {{"DRIFT", &set.lgp[P_DRIFT], 0, 100, KD_NUM, G_LG, 0}, {"OFFER", &set.lgp[P_OFFER], 0, 100, KD_NUM, G_LG, 0},
+     {"TEMPO", &set.lgp[P_TEMPO], 0, 100, KD_NUM, G_LG, 0}, {"TRANSPOSE", &set.lgp[P_TRANSPOSE], 0, 24, KD_LIST, G_LG, TRANS_NAME}},
+    {{"BREATH", &set.lgp[P_BREATH], 0, 100, KD_NUM, G_LG, 0}, {"TIDE", &set.lgp[P_TIDE], 0, 100, KD_NUM, G_LG, 0},
+     {"TURN", &set.lgp[P_TURN], 0, 100, KD_NUM, G_LG, 0}, {"PACE", &set.lgp[P_PACE], 0, 100, KD_NUM, G_LG, 0}},
+    {{"CHORDS", &set.lgp[P_CH_LEVEL], 0, 100, KD_NUM, G_LG, 0}, {"STIR", &set.lgp[P_CH_BUSY], 0, 100, KD_NUM, G_LG, 0},
+     {"SPREAD", &set.lgp[P_CH_SPREAD], 0, 100, KD_NUM, G_LG, 0}, {"WANDER", &set.lgp[P_CH_WANDER], 0, 100, KD_NUM, G_LG, 0}},
+    {{"WORLD", &set.lg_world, 0, EN_NWORLD - 1, KD_LIST, G_LGW, lg_world_names}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME},
+     {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}, {"", &ed.pad, 0, 1, KD_LIST, G_NONE, ONOFF_NAME}},
 };
 
 static int settings_ok(void)
@@ -972,15 +1070,19 @@ void app_init(void)
     }
     {
         int n = plat_store_load(OBJ_SETTINGS, &set, sizeof set);
-        if (n == SET_SIZE_V2) { arp_defaults(); seq_defaults(); }   /* saved by an older version: all the rest is kept */
-        else if (n == SET_SIZE_V3 || n == SET_SIZE_V4) seq_defaults();
+        if (n == SET_SIZE_V2) { arp_defaults(); seq_defaults(); lg_defaults(); }   /* saved by an older version: all the rest is kept */
+        else if (n == SET_SIZE_V3 || n == SET_SIZE_V4) { seq_defaults(); lg_defaults(); }
+        else if (n == SET_SIZE_V5) lg_defaults();
         else if (n != (int)sizeof set) n = -1;
         if (n < 0 || !settings_ok()) settings_defaults();
     }
     if (set.page >= PG_ED1) set.page = PG_MAIN;      /* the editor never opens by itself */
     cust_sanitize();
     seq_sanitize();
+    lg_sanitize();
     eng_init();
+    en_init();                           /* the music of LAGOON (resting until PLAY + REC) */
+    { int w; for (w = 0; w < EN_NWORLD; w++) lg_world_names[w] = en_world_name(w); }
     eng_seq_resolver(rhythm_make);
     send_sound();
     send_rhythm();
@@ -1014,7 +1116,7 @@ static struct {
     uint32_t msg_until;
     uint32_t keys, btn;
     uint32_t frame_at, home_at;
-    uint8_t help, help_drawn, home_long, diag;
+    uint8_t help, help_drawn, home_long, diag, play_pending;
     uint32_t reset_at;                   /* HOME + REC held since (0: not) */
     uint8_t reset_shown, reset_done;
     uint8_t bowl, dark, clean;           /* fun: the bowl view, the light off, no info on the screen */
@@ -1077,6 +1179,7 @@ static float knob_text(const kdef_t *d, char *b)
     float f = (float)(v - d->lo) / (float)(d->hi - d->lo);
     switch (d->kind) {
     case KD_LIST: b[0] = 0; text_cat(b, d->names[v]); break;
+    case KD_NUM: int_text(v, b); break;
     case KD_BPM: if (ck_bpm > 0.0f) { int_text((int32_t)(ck_bpm + 0.5f), b); text_cat(b, " SYNC"); } else int_text(v, b); break;
     case KD_GLIDE:
         if (v < 1) { b[0] = 0; text_cat(b, "OFF"); }
@@ -1105,6 +1208,7 @@ static const char *grid_label(char *buf)         /* the name of the grid / custo
 static void apply_group(int g)
 {
     switch (g) {
+    case G_LGW: en_set_world(set.lg_world); app_say("WORLD", en_world_name(set.lg_world)); break;
     case G_SQN:
         seq_cur()->n_idx = sq.n;
         sq.cfg_dirty = 1; sq.dirty = 0xFFFFFFFFu;
@@ -1144,6 +1248,7 @@ static void apply_group(int g)
 
 static void knob(int k, int32_t e)
 {
+    if (set.page >= NPAGE) return;
     const kdef_t *d = &KD[set.page][k];
     if (!d->lab[0]) return;              /* an empty slot of the name page */
     prev_drums = set.drums;
@@ -1151,6 +1256,10 @@ static void knob(int k, int32_t e)
     int32_t n = clamp((int32_t)*d->v + step, d->lo, d->hi);
     if (n == *d->v) return;
     *d->v = (uint8_t)n;
+    if (d->grp == G_LG) {                /* a parameter of the music: to it, at its value */
+        int pm = LG_MAP[set.page - PG_LG1][k];
+        if (pm != 255) en_set(pm, n + en_param_info(pm)->lo);
+    }
     apply_group(d->grp);
     dirty();
 }
@@ -1185,6 +1294,21 @@ static void encoder(int k, int32_t e)
     dirty();
 }
 
+static void play_action(void)            /* PLAY / STOP */
+{
+    if (lg.on) {                         /* in LAGOON: the music rests, or goes on */
+        lg.paused ^= 1u;
+        en_play(!lg.paused);
+        app_say("LAGOON", lg.paused ? "PAUSED" : "PLAYING");
+        return;
+    }
+    if (eng_seq_running() || sq.start_pend) { seq_stop(); app_say("SEQ", "STOPPED"); }
+    else if (active) { stop(); app_say("PLAY", "STOPPED"); }
+    else if (seq_has()) seq_start();
+    else if (last_idx >= 0 && (set.rhythm || set.arp_mode)) { play(last_idx); app_say("PLAY", "STARTED"); }
+    else app_say("PLAY", "NEEDS RHYTHM OR ARP");
+}
+
 static void button(int k)
 {
     char t[8];
@@ -1194,7 +1318,7 @@ static void button(int k)
     for (p = 1; p < NPAGE; p++)
         if (PAGE_BTN[p] == k) {          /* a page; the same button again: back to the main page */
             ed_close();
-            set.page = (uint8_t)(set.page == p ? PG_MAIN : p);
+            set.page = (uint8_t)(set.page == p ? (lg.on ? PG_LG1 + lg.page : PG_MAIN) : p);
             dirty();
             return;
         }
@@ -1214,6 +1338,10 @@ static void button(int k)
         eng_muffle(ui.bowl ? 1.0f : 0.0f);
         return;
     case B_REC:
+        if (((btn_now >> B_PLAY) & 1u) && !shift && !((ui.btn >> B_HOME) & 1u)) {   /* PLAY + REC: LAGOON */
+            ui.play_pending = 0; ui.rec_used = 1; lg_toggle();
+            return;
+        }
         ui.rec_at = plat_ms();
         ui.rec_used = (uint8_t)((((ui.btn >> B_HOME) & 1u) || shift) ? 1 : 0);   /* acts on release (a tap), or with a key */
         if (shift && !((ui.btn >> B_HOME) & 1u)) fun(k);                         /* SEL + REC: food */
@@ -1232,15 +1360,9 @@ static void button(int k)
         dirty();
         return;
     case B_PLAY:
-        if (!shift) {                    /* PLAY / STOP: the last chord's rhythm or arpeggio */
-            if (eng_seq_running() || sq.start_pend) { seq_stop(); app_say("SEQ", "STOPPED"); }
-            else if (active) { stop(); app_say("PLAY", "STOPPED"); }
-            else if (seq_has()) seq_start();
-            else if (last_idx >= 0 && (set.rhythm || set.arp_mode)) { play(last_idx); app_say("PLAY", "STARTED"); }
-            else app_say("PLAY", "NEEDS RHYTHM OR ARP");
-            return;
-        }
-        fun(k);                          /* SEL + PLAY: just the picture */
+        if (shift) { fun(k); return; }   /* SEL + PLAY: just the picture */
+        if ((btn_now >> B_REC) & 1u) { ui.rec_used = 1; lg_toggle(); return; }       /* PLAY + REC: LAGOON */
+        ui.play_pending = 1;             /* PLAY acts on release (REC may still come: LAGOON) */
         return;
     case B_OCTDN:
     case B_OCTUP:
@@ -1265,9 +1387,17 @@ static void input(void)
         dg_at = now;
     }
     seq_poll();
+    if (lg.on && now - lg.key_at > 2500u) {      /* LAGOON: between keys the big name is the root the music is on */
+        chord_txt[0] = 0;
+        text_cat(chord_txt, NOTE[en_root % 12u]);
+    }
     btn_now = btn;
     for (k = 0; k < NKEYS; k++) {
         uint32_t bit = 1u << k;
+        if (lg.on) {                     /* LAGOON: a key offers to the music and sounds a chord or a note */
+            if ((keys & bit) && !(ui.keys & bit)) lg_key((int)k);
+            continue;
+        }
         if ((keys & bit) && !(ui.keys & bit)) {
             /* with a rhythm the chord keeps playing: the same key again stops it */
             if (((btn >> B_REC) & 1u) && !((btn >> B_HOME) & 1u)) { ui.rec_used = 1; ed_open((int)k); dirty(); }   /* REC + key: edit */
@@ -1283,6 +1413,21 @@ static void input(void)
         uint32_t bit = 1u << k;
         if ((btn & bit) && !(ui.btn & bit)) button((int)k);
     }
+    if (!((btn >> B_PLAY) & 1u) && ((ui.btn >> B_PLAY) & 1u) && ui.play_pending) {   /* PLAY let go: its action */
+        ui.play_pending = 0;
+        play_action();
+    }
+    if (lg.on && !lg.rec && ((btn >> B_REC) & 1u) && !ui.rec_used && now - ui.rec_at > 400u) {   /* REC held in LAGOON: a phrase */
+        lg.rec = 1;
+        ui.rec_used = 1;
+        en_rec(1);
+        app_say("REC", "PLAY A PHRASE");
+    }
+    if (lg.rec && !((btn >> B_REC) & 1u)) {                                     /* REC let go: the phrase is taken in */
+        lg.rec = 0;
+        en_rec(0);
+        app_say("REC", "PHRASE TAKEN");
+    }
     /* SEL released without any other button: a tap, the CHORDS page (the old SCL button) */
     if (!((btn >> B_SEL) & 1u) && ((ui.btn >> B_SEL) & 1u) && !ui.sel_used && now - ui.sel_at < 600u) {
         ed_close();
@@ -1291,7 +1436,8 @@ static void input(void)
     }
     /* REC released alone: inside the editor the next of its three pages (chord, colour, name) */
     if (!((btn >> B_REC) & 1u) && ((ui.btn >> B_REC) & 1u) && !ui.rec_used) {
-        if (ed.open) {
+        if (lg.on) lg_next_page();       /* LAGOON: REC touched: the next page of the music */
+        else if (ed.open) {
             ed.sub = (uint8_t)((ed.sub + 1) % 3);
             set.page = (uint8_t)(PG_ED1 + ed.sub);
             if (ed.sub == 2) ed_load_char();
@@ -1310,6 +1456,7 @@ static void input(void)
             ui.reset_done = 1;
             if (active) stop();
             ed.open = 0;
+            if (lg.on) lg_exit();
             seq_stop();
             sq.step = 0;
             settings_defaults();
@@ -1335,6 +1482,7 @@ static void input(void)
         if (ui.reset_at) ui.help = 0;
     } else if ((ui.btn >> B_HOME) & 1u) {
         if (ui.home_long) { ui.help = 0; ui.help_drawn = 0; }
+        else if (lg.on) { lg.page = 0; set.page = PG_LG1; dirty(); }                   /* LAGOON: home is its first page */
         else if (set.page != PG_MAIN) { ed_close(); set.page = PG_MAIN; dirty(); }
     }
     for (k = 0; k < NE; k++)
@@ -1352,6 +1500,7 @@ static void input(void)
     if (set.page != PG_MAIN && PAGE_BTN[set.page] != 0xFF) lit_btn |= 1u << PAGE_BTN[set.page];
     if (set.arp_mode || set.page == PG_ARP1 || set.page == PG_ARP2) lit_btn |= 1u << B_ARP;
     if (eng_seq_running() || (set.page >= PG_SEQ1 && set.page <= PG_SEQ3)) lit_btn |= 1u << B_SEQ;
+    if (lg.on) lit_btn |= (1u << B_PLAY) | (1u << B_REC);      /* LAGOON: PLAY and REC lit */
     if (ed.open) {                       /* the editor: REC lit, SAVE lit while there is something to save */
         lit_btn |= 1u << B_REC;
         if (ed.dirty) lit_btn |= 1u << B_SAVE;
@@ -2311,6 +2460,10 @@ static void draw_bottom_text(void)       /* in the second canvas: y 0 = screen r
         cust_name(&ed.p, nm);
         text_cat(t, nm);
         if (ed.dirty) text_cat(t, " *");
+    } else if (set.page >= PG_LG1 && set.page <= PG_LG6) {         /* LAGOON: the world the music is in */
+        text_cat(t, en_world_name(en_here));
+        if (lg.rec) text_cat(t, " REC");
+        if (lg.paused) text_cat(t, " PAUSED");
     } else if (set.page >= PG_SEQ1 && set.page <= PG_SEQ3) {      /* the box under the cursor of how many, the one playing */
         char b[12];
         text_cat(t, "BOX "); int_text(sq.step + 1, b); text_cat(t, b);
@@ -2467,6 +2620,17 @@ int app_expect(const char *what, int *got)
         *got = 0;
     }
     else if (!strcmp(what, "diag")) *got = ui.diag;
+    else if (!strcmp(what, "saveold5")) {  /* test: the settings as the version before LAGOON saved them, then wiped from RAM */
+        plat_store_save(OBJ_SETTINGS, &set, SET_SIZE_V5);
+        memset(&set, 0, sizeof set);
+        *got = 0;
+    }
+    else if (!strcmp(what, "lgon")) *got = lg.on;
+    else if (!strcmp(what, "lgrec")) *got = lg.rec;
+    else if (!strcmp(what, "lgnotes")) *got = en_notes;
+    else if (!strcmp(what, "lgvoices")) *got = eng_lagoon_voices();
+    else if (!strcmp(what, "lgworld")) *got = set.lg_world;
+    else if (!strcmp(what, "lgdens")) *got = set.lgp[P_DENSITY];
     else if (!strcmp(what, "arpmode")) *got = set.arp_mode;
     else if (!strcmp(what, "arpticks")) *got = eng_arp_ticks();
     else if (!strcmp(what, "arpoff")) *got = (int)__builtin_offsetof(settings_t, arp_mode);

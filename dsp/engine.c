@@ -37,7 +37,7 @@ static float *const ap_buf[4] = {ap_buf0, ap_buf1, ap_buf2, ap_buf3};
 
 /* ------------------------------------------------------------------ command queue (main loop -> render) --- */
 enum { CMD_SOUND, CMD_RHYTHM, CMD_CHORD, CMD_STOP, CMD_PARAMS, CMD_FX, CMD_GROOVE, CMD_DRUMS, CMD_BASS, CMD_MUFFLE,
-       CMD_BLIP, CMD_PANIC, CMD_SYNC, CMD_ARP, CMD_SQSTEP, CMD_SQCFG, CMD_SQRUN };
+       CMD_BLIP, CMD_PANIC, CMD_SYNC, CMD_ARP, CMD_SQSTEP, CMD_SQCFG, CMD_SQRUN, CMD_LAGOON, CMD_LNOTE };
 typedef struct {
     uint8_t t;
     union {
@@ -47,6 +47,7 @@ typedef struct {
         struct { uint8_t mode, rate, octs; float gate, swing; } a;
         struct { uint8_t idx; seqstep_t s; } q;
         uint8_t sqv;
+        struct { float note, vel, dur; } ln;
         struct { float bpm, cut, q, side; uint8_t drums; } p;
         struct { float rev, del, trem, chorus; } f;
         float m;
@@ -149,6 +150,10 @@ static struct {
         seqstep_t st[32];
     } sq;
     void (*sq_res)(int, rhythm_t *);    /* the rhythm of an index, given by the app */
+    /* Lagoon (PaperLagoon's music, BLOPY's sound): the 4 voices play single notes, each with its own envelope */
+    uint8_t poly;
+    uint8_t pst[4];                     /* 0 free, 5 waiting for its delay, 1 attack, 2 decay, 3 held, 4 release */
+    float pe[4], pwait[4], pvel[4], pgate[4];
     float vmute[4];                     /* the voices heard: all, or only voice 0 (louder) with the arpeggiator */
     volatile int arp_ticks, nhits;
     volatile int last_hit;
@@ -202,6 +207,17 @@ void eng_seq_state(int *pos, int *left, int *len) { *pos = E.sq.pos; *left = E.s
 int eng_seq_running(void) { return E.sq.on; }
 int eng_cmd_room(void) { uint32_t h = cq_head, t = cq_tail; return (int)((t + QN - h - 1u) % QN); }
 void eng_seq_resolver(void (*fn)(int, rhythm_t *)) { E.sq_res = fn; }
+
+void eng_lagoon(int on) { cmd_t c; c.t = CMD_LAGOON; c.u.sqv = (uint8_t)(on != 0); push(&c); }
+void eng_lnote(int note, float vel, float dur_s)
+{
+    cmd_t c;
+    c.t = CMD_LNOTE;
+    c.u.ln.note = (float)note; c.u.ln.vel = vel; c.u.ln.dur = dur_s;
+    push(&c);
+}
+int eng_lagoon_voices(void) { int i, n = 0; for (i = 0; i < 4; i++) n += E.pst[i] != 0; return n; }
+extern void en_run(uint32_t n);        /* lagoon.c: the music for N samples */
 
 void eng_arp(int mode, int rate, int octs, float gate, float swing)
 {
@@ -344,6 +360,29 @@ static void midi_chord_off(void)
         if (E.mv[i] != MIDI_NONE) { midi_off(E.mv[i]); E.mv[i] = MIDI_NONE; }
     if (E.bmotif == MOTIF_SUIT) midi_bass_off();
 }
+
+/* A note of the music (render context, from en_run): the quietest voice takes it, WAIT samples from now, for DUR seconds. */
+void lg_out(int note, float vel, int32_t wait, float dur_s, int role)
+{
+    int i, best = 0;
+    float low = 1e9f;
+    (void)role;
+    if (!E.poly) return;
+    for (i = 0; i < 4; i++) {
+        float sc = E.pst[i] == 0 ? -1.0f : E.pst[i] == 4 ? E.pe[i] : 1.0f + E.pe[i];
+        if (sc < low) { low = sc; best = i; }
+    }
+    i = best;
+    if (E.pst[i] && E.mv[i] != MIDI_NONE) { midi_off(E.mv[i]); E.mv[i] = MIDI_NONE; }
+    E.v[i].m = E.v[i].target = (float)note;
+    E.v[i].inc = 0.0f;
+    E.pvel[i] = fm_clampf(vel, 0.05f, 1.0f);
+    E.pwait[i] = (float)(wait < 0 ? 0 : wait) + 1.0f;
+    E.pgate[i] = fm_maxf(dur_s, 0.1f) * SR;
+    E.pe[i] = 0.0f;
+    E.pst[i] = 5;
+}
+
 /* the chord changed under held notes (a glide): the new notes, legato: the new ones on before the old ones off (a
  * synthesizer's glide, set to legato, slides between them), the notes in both left alone */
 static int midi_in_set(const uint8_t *s, int n, uint8_t x)
@@ -710,6 +749,18 @@ static void run_commands(void)
             chord_stop();
             check_run();
             break;
+        case CMD_LAGOON: {
+            int k;
+            for (k = 0; k < 4; k++) { E.pst[k] = 0; E.pe[k] = 0.0f; E.vmute[k] = 1.0f; }
+            E.poly = c->u.sqv;
+            chord_stop();                       /* nothing of the chords goes on: the voices are the music's now (or the chords' again) */
+            E.e = 0.0f; E.stage = 0; E.sq.on = 0;
+            midi_chord_off();
+            E.vel = 0.8f;
+            check_run();
+            break;
+        }
+        case CMD_LNOTE: lg_out((int)c->u.ln.note, c->u.ln.vel, 0, c->u.ln.dur, 0); break;
         case CMD_SQSTEP:
             E.sq.st[c->u.q.idx & 31] = c->u.q.s;
             if (E.sq.on && E.sq.n == 1 && (c->u.q.idx & 31) == 0) { E.sq.pos = -1; E.sq.left = 0; }   /* the drone changed: strike it anew */
@@ -832,6 +883,8 @@ void eng_render(int32_t *lr, uint32_t n, float gain)
     {
         float dC = fm_expf(-1.0f / (fm_maxf(0.005f, p->dec) * SR * 0.3f));
         float rC = fm_expf(-1.0f / (fm_maxf(0.004f, E.rel_s / SR) * SR * 0.25f));
+        const float patk = fm_maxf(1.0f, fm_minf(p->atk, 0.5f) * SR);                           /* Lagoon's notes: the sound's own attack, */
+        const float prC = fm_expf(-1.0f / (fm_maxf(0.05f, fm_minf(p->rel, 3.0f)) * SR * 0.25f));   /* and its own release */
         float fC = fm_expf(-1.0f / (fm_maxf(0.01f, p->fdec) * SR * 0.33f));
         float iC = fm_expf(-1.0f / (fm_maxf(0.01f, p->idec) * SR * 0.33f));
         const float duckC = 0.99974808f;          /* exp(-1 / (0.09 s)) */
@@ -852,6 +905,7 @@ void eng_render(int32_t *lr, uint32_t n, float gain)
 
         for (c0 = 0; c0 < n; c0 += CHUNK) {
             uint32_t cn = n - c0 < CHUNK ? n - c0 : CHUNK;
+            if (E.poly) en_run(cn);              /* Lagoon: the music for these samples (its notes land on the voices) */
             float inc1[4], inc2[4], incc[4], incm[4], ksL[4], binc;
             float wob = p->wob * 0.01f * fm_sin_turns(E.wob_ph), fc, ch1, ch2;
             E.wob_ph += p->wob_rate * (float)cn / SR;
@@ -976,7 +1030,39 @@ void eng_render(int32_t *lr, uint32_t n, float gain)
                 /* voices */
                 for (i = 0; i < 4; i++) {
                     voice_t *v = &E.v[i];
-                    float vo;
+                    float vo, pamp = 1.0f;
+                    if (E.poly) {               /* Lagoon: this voice's note, its delay, its own envelope */
+                        if (E.pst[i] == 5) {
+                            E.pwait[i] -= 1.0f;
+                            if (E.pwait[i] <= 0.0f) {
+                                E.pst[i] = 1;
+                                E.pe[i] = 0.0f;
+                                if (eng == ENGINE_PLUCK) excite(v, p->bright);
+                                E.fenv = 1.0f; E.ienv = 1.0f;
+                                E.mvel = (uint8_t)(30.0f + 97.0f * E.pvel[i]);
+                                midi_voice_on((int)i);
+                            }
+                        }
+                        switch (E.pst[i]) {
+                        case 1: E.pe[i] += E.pvel[i] / patk; if (E.pe[i] >= E.pvel[i]) { E.pe[i] = E.pvel[i]; E.pst[i] = 2; } break;
+                        case 2: {
+                            float sl = p->sus * E.pvel[i];
+                            E.pe[i] = sl + (E.pe[i] - sl) * dC;
+                            if (fm_fabsf(E.pe[i] - sl) < 1e-4f) E.pst[i] = 3;
+                            break;
+                        }
+                        case 4: E.pe[i] *= prC; if (E.pe[i] < 1e-5f) { E.pe[i] = 0.0f; E.pst[i] = 0; } break;
+                        default: break;
+                        }
+                        if (E.pst[i] >= 1 && E.pst[i] <= 3) {
+                            E.pgate[i] -= 1.0f;
+                            if (E.pgate[i] <= 0.0f) {
+                                E.pst[i] = 4;
+                                if (E.mv[i] != MIDI_NONE) { midi_off(E.mv[i]); E.mv[i] = MIDI_NONE; }
+                            }
+                        }
+                        pamp = E.pe[i];
+                    }
                     if (E.sdel[i] > 0.0f) {         /* strum: this voice waits its turn */
                         E.sdel[i] -= 1.0f;
                         if (E.sdel[i] <= 0.0f) {
@@ -1007,7 +1093,7 @@ void eng_render(int32_t *lr, uint32_t n, float gain)
                         if (E.sdel[i] <= 0.0f) E.sg[i] = fm_minf(1.0f, E.sg[i] + 0.004f);
                         vo *= E.sg[i];
                     }
-                    sum += vo * E.vmute[i];
+                    sum += vo * E.vmute[i] * pamp;
                 }
                 sum += p->noise * rnd() * 4.0f;
                 /* filter: TPT state-variable lowpass */
@@ -1057,7 +1143,7 @@ void eng_render(int32_t *lr, uint32_t n, float gain)
                     }
                     bass = o * amp * E.blevel * 0.75f;
                 }
-                y = (sum * lvl * E.e * fade) + bass * 0.2f;
+                y = (sum * lvl * (E.poly ? 1.0f : E.e) * fade) + bass * 0.2f;
                 if (E.trem > 0.001f) y *= 1.0f - E.trem * (0.5f + 0.5f * fm_sin_turns(E.tr_ph));
                 /* kick: short, dry, no click */
                 if (E.k_amp > 1e-4f) {

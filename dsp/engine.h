@@ -57,6 +57,9 @@ void eng_chord(const float notes[4], const float order[4], float bass, float gli
  * 1/16 1/32; octs 1..4; gate 0..1; swing 0..1 */
 void eng_arp(int mode, int rate, int octs, float gate, float swing);
 int eng_arp_ticks(void);
+void eng_lagoon(int on);
+void eng_lnote(int note, float vel, float dur_s);   /* Lagoon: a note of its own, now (the keys); needs eng_lagoon(1) */
+int eng_lagoon_voices(void);          /* the voices sounding in Lagoon (for the tests) */               /* Lagoon: the voices play the notes of PaperLagoon's music (en_run), each its own envelope; off: the chords' */
 int eng_hits(void);                    /* chord hits struck so far (for the tests) */
 
 /* the chord sequencer: up to 32 steps, each a chord (4 notes low to high, the same in chord-tone order, the bass; the first
@@ -93,3 +96,4 @@ void eng_render(int32_t *lr, uint32_t n, float gain);
 int eng_last_step(uint32_t *at_ms, int *kick);
 int eng_last_hit(uint32_t *at_ms);
 float eng_level(void);                 /* output level, 0..1, smoothed */
+

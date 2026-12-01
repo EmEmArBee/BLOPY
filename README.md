@@ -15,6 +15,13 @@ Fork of **Blop by Obsimo** (OSR-Experiment/OSR-1, GPL-3.0-only) for the M-VAVE F
   random, played = chord-tone order), RATE (1/4, 1/8, 1/16, 1/32), OCTAVES (1-4), GATE. Page 2: SWING, LATCH (the arpeggio
   goes on after the key). It follows the clock (MIDI clock from the computer too) and goes out on MIDI. With a RHYTHM the
   pattern is the mask: a rest is a rest, its velocities are the arpeggio's. STRUM does nothing while the arpeggio plays.
+- **LAGOON (PLAY + REC together).** The music of [PaperLagoon](https://github.com/hacha/paperlagoon) by hacha (its worlds, its
+  hidden state, its scales and memory), played by this engine's voices: your sound, your reverb and delay. PLAY + REC again
+  leaves. Inside: REC touched goes to the next page (LAGOON, SEQ, ENV, LFO, CHORDS, WORLD), REC held takes a phrase you play
+  in, HOME is the first page, PLAY rests the music or lets it go on, SELECT/PRESET still choose the sound, FX opens BLOPY's
+  effects. The keys offer to the music and sound a chord (a note, when the sequencer has chords). The big name between
+  keys is the root the music is on. Not yet: the music following the sequencer's chords, the pulse, the lagoon's own
+  graphics.
 - **PLAY / STOP** starts the last chord's rhythm or arpeggio again, or stops it.
 - Fixed: the same key in two octaves could play exactly the same notes (F#, Bb...).
 - **Chord sequencer (boxes).** SEQ opens its 3 pages (again: the next page, then back to main). The screen shows the boxes of the

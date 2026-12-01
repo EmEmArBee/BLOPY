@@ -773,6 +773,127 @@ expect hits 4
 expect sounding 1
 tap PLAY
 wait 600
+# ===== LAGOON: PLAY + REC (the music of PaperLagoon, played by this engine) =====
+tap HOME
+wait 700
+expect lgon 0
+# (an empty pattern in the sequencer: RESET on its third page)
+tap SEQ
+wait 50
+tap SEQ
+wait 50
+tap SEQ
+wait 50
+turn K2 2
+wait 30
+tap SAVE
+wait 100
+tap HOME
+wait 700
+turn K2 -2
+press PLAY
+wait 40
+press REC
+wait 40
+release REC
+wait 40
+release PLAY
+wait 300
+expect lgon 1
+expect page 15
+# the music plays by itself, and a key sounds a chord (4 voices) and offers to the music
+wait 6000
+expect lgnotes 3
+key 7 down
+wait 150
+expect lgvoices 4
+key 7 up
+wait 200
+# the knobs are the music's: DENSITY, then REC touched goes to the next page, and round
+turn K1 5
+wait 30
+expect lgdens 72
+tap REC
+wait 100
+expect page 16
+tap REC
+wait 100
+tap REC
+wait 100
+tap REC
+wait 100
+tap REC
+wait 100
+expect page 20
+tap REC
+wait 100
+expect page 15
+# REC held: a phrase played in (the page does not change); HOME: the first page
+tap REC
+wait 100
+expect page 16
+press REC
+wait 700
+expect lgrec 1
+key 9 down
+wait 100
+key 9 up
+wait 200
+release REC
+wait 200
+expect lgrec 0
+expect page 16
+tap HOME
+wait 700
+expect page 15
+# PLAY + REC again (REC first this time): back to the chords
+press REC
+wait 40
+press PLAY
+wait 40
+release PLAY
+wait 40
+release REC
+wait 300
+expect lgon 0
+expect page 0
+key 7 down
+wait 200
+expect lgvoices 0
+key 7 up
+wait 200
+# the sequencer has a chord: in LAGOON the keys play a note, not a chord
+tap SEQ
+wait 50
+key 7 down
+wait 80
+key 7 up
+wait 50
+tap HOME
+wait 700
+press PLAY
+wait 40
+press REC
+wait 40
+release REC
+wait 40
+release PLAY
+wait 300
+key 9 down
+wait 150
+expect lgvoices 1
+key 9 up
+wait 200
+press PLAY
+wait 40
+press REC
+wait 40
+release REC
+wait 40
+release PLAY
+wait 300
+expect lgon 0
+
 # a save from before the sequencer (560 bytes) still loads: the arpeggiator and the presets stay, the sequences are empty
 tap ARP
 wait 50
@@ -833,3 +954,17 @@ wait 300
 turn PRESET 1
 wait 100
 expect hits 3
+
+# a save from before LAGOON (1544 bytes) still loads: the arpeggiator and the presets stay, the music is at its defaults
+tap ARP
+wait 50
+turn K1 2
+wait 30
+expect saveold5 0
+reboot
+wait 1000
+expect arpmode 2
+expect c0used 1
+expect lgdens 45
+expect lgworld 0
+

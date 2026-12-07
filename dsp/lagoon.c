@@ -659,7 +659,6 @@ static void motif_keep(void)                     /* the motif ending, into the m
         mem_n++;
 }
 
-static uint8_t fig_vary_pending;
 static int reps_new(void)                        /* passes of a motif: Repeat 50: 2..4 */
 {
     int r = (int)(repeat * 4.0f) + irand(3);
